@@ -20,41 +20,46 @@ import (
 	"context"
 	"strings"
 
-	"github.com/docker/compose/v2/pkg/api"
-	"github.com/docker/compose/v2/pkg/progress"
-	"github.com/docker/compose/v2/pkg/utils"
+	"github.com/docker/compose/v5/pkg/api"
 )
 
 func (s *composeService) Stop(ctx context.Context, projectName string, options api.StopOptions) error {
-	return progress.RunWithTitle(ctx, func(ctx context.Context) error {
-		return s.stop(ctx, strings.ToLower(projectName), options)
-	}, s.stdinfo(), "Stopping")
+	return Run(ctx, func(ctx context.Context) error {
+		return s.stop(ctx, strings.ToLower(projectName), options, nil)
+	}, "stop", s.events)
 }
 
-func (s *composeService) stop(ctx context.Context, projectName string, options api.StopOptions) error {
-	containers, err := s.getContainers(ctx, projectName, oneOffExclude, true)
-	if err != nil {
-		return err
-	}
-
+// stop builds and executes a Stop-only plan: the containers of the targeted
+// services, none of their dependents, in reverse dependency order (see
+// planStopPhase). It never converges anything. The listener, when there is one,
+// receives the logs of the pre_stop hooks.
+func (s *composeService) stop(ctx context.Context, projectName string, options api.StopOptions, listener api.ContainerEventListener) error {
 	project := options.Project
 	if project == nil {
+		containers, err := s.getContainers(ctx, projectName, oneOffExclude, true)
+		if err != nil {
+			return err
+		}
 		project, err = s.getProjectWithResources(ctx, containers, projectName)
 		if err != nil {
 			return err
 		}
 	}
 
-	if len(options.Services) == 0 {
-		options.Services = project.ServiceNames()
+	observed, err := s.collectObservedState(ctx, project, ScopeStop)
+	if err != nil {
+		return err
 	}
 
-	w := progress.ContextWriter(ctx)
-	return InReverseDependencyOrder(ctx, project, func(c context.Context, service string) error {
-		if !utils.StringContains(options.Services, service) {
-			return nil
-		}
-		serv := project.Services[service]
-		return s.stopContainers(ctx, w, &serv, containers.filter(isService(service)).filter(isNotOneOff), options.Timeout)
-	})
+	plan, err := reconcile(ctx, project, observed, ReconcileOptions{
+		Scope:    ScopeStop,
+		Services: options.Services,
+		Timeout:  options.Timeout,
+	}, s.prompt)
+	if err != nil {
+		return err
+	}
+	exec := s.newPlanExecutor(project, observed)
+	exec.listener = listener
+	return exec.run(ctx, plan)
 }

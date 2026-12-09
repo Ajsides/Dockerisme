@@ -18,25 +18,23 @@ package compose
 
 import (
 	"context"
-	"fmt"
 	"strings"
 
-	moby "github.com/docker/docker/api/types"
-	"golang.org/x/sync/errgroup"
+	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/client"
 
-	"github.com/docker/compose/v2/pkg/api"
-	"github.com/docker/compose/v2/pkg/progress"
+	"github.com/docker/compose/v5/internal/concurrency"
+	"github.com/docker/compose/v5/internal/progress"
+	"github.com/docker/compose/v5/pkg/api"
 )
 
 func (s *composeService) Kill(ctx context.Context, projectName string, options api.KillOptions) error {
-	return progress.RunWithTitle(ctx, func(ctx context.Context) error {
+	return Run(ctx, func(ctx context.Context) error {
 		return s.kill(ctx, strings.ToLower(projectName), options)
-	}, s.stdinfo(), "Killing")
+	}, "kill", s.events)
 }
 
 func (s *composeService) kill(ctx context.Context, projectName string, options api.KillOptions) error {
-	w := progress.ContextWriter(ctx)
-
 	services := options.Services
 
 	var containers Containers
@@ -45,36 +43,29 @@ func (s *composeService) kill(ctx context.Context, projectName string, options a
 		return err
 	}
 
-	project := options.Project
-	if project == nil {
-		project, err = s.getProjectWithResources(ctx, containers, projectName)
-		if err != nil {
-			return err
-		}
+	project, err := s.projectOrFromResources(ctx, options.Project, containers, projectName)
+	if err != nil {
+		return err
 	}
 
 	if !options.RemoveOrphans {
 		containers = containers.filter(isService(project.ServiceNames()...))
 	}
 	if len(containers) == 0 {
-		_, _ = fmt.Fprintf(s.stdinfo(), "no container to kill")
-		return nil
+		return api.ErrNoResources
 	}
 
-	eg, ctx := errgroup.WithContext(ctx)
-	containers.
-		forEach(func(container moby.Container) {
-			eg.Go(func() error {
-				eventName := getContainerProgressName(container)
-				w.Event(progress.KillingEvent(eventName))
-				err := s.apiClient().ContainerKill(ctx, container.ID, options.Signal)
-				if err != nil {
-					w.Event(progress.ErrorMessageEvent(eventName, "Error while Killing"))
-					return err
-				}
-				w.Event(progress.KilledEvent(eventName))
-				return nil
-			})
+	return concurrency.ForEachBounded(ctx, s.maxConcurrency, containers, func(ctx context.Context, ctr container.Summary) error {
+		eventName := getContainerProgressName(ctr)
+		s.events.On(progress.New(eventName, api.Working, api.StatusKilling))
+		_, err := s.apiClient().ContainerKill(ctx, ctr.ID, client.ContainerKillOptions{
+			Signal: options.Signal,
 		})
-	return eg.Wait()
+		if err != nil {
+			s.events.On(progress.Error(eventName, "Error while Killing"))
+			return err
+		}
+		s.events.On(progress.New(eventName, api.Done, api.StatusKilled))
+		return nil
+	})
 }

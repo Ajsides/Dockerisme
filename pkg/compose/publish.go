@@ -18,105 +18,58 @@ package compose
 
 import (
 	"context"
-	"os"
 
 	"github.com/compose-spec/compose-go/v2/types"
-	"github.com/distribution/reference"
-	"github.com/docker/buildx/util/imagetools"
-	"github.com/docker/compose/v2/internal/ocipush"
-	"github.com/docker/compose/v2/pkg/api"
-	"github.com/docker/compose/v2/pkg/progress"
+	"github.com/moby/moby/client"
+
+	"github.com/docker/compose/v5/internal/publish"
+	"github.com/docker/compose/v5/internal/registry"
+	"github.com/docker/compose/v5/pkg/api"
 )
 
+// publish lives in internal/publish: composeService serves it by handing that
+// package the engine it acts on.
+
 func (s *composeService) Publish(ctx context.Context, project *types.Project, repository string, options api.PublishOptions) error {
-	return progress.RunWithTitle(ctx, func(ctx context.Context) error {
-		return s.publish(ctx, project, repository, options)
-	}, s.stdinfo(), "Publishing")
-}
-
-func (s *composeService) publish(ctx context.Context, project *types.Project, repository string, options api.PublishOptions) error {
-	err := s.Push(ctx, project, api.PushOptions{IgnoreFailures: true, ImageMandatory: true})
-	if err != nil {
+	if err := options.Validate(); err != nil {
 		return err
 	}
-
-	named, err := reference.ParseDockerRef(repository)
-	if err != nil {
-		return err
-	}
-
-	resolver := imagetools.New(imagetools.Opt{
-		Auth: s.configFile(),
-	})
-
-	var layers []ocipush.Pushable
-	for _, file := range project.ComposeFiles {
-		f, err := os.ReadFile(file)
-		if err != nil {
-			return err
-		}
-
-		layerDescriptor := ocipush.DescriptorForComposeFile(file, f)
-		layers = append(layers, ocipush.Pushable{
-			Descriptor: layerDescriptor,
-			Data:       f,
-		})
-	}
-
-	if options.ResolveImageDigests {
-		yaml, err := s.generateImageDigestsOverride(ctx, project)
-		if err != nil {
-			return err
-		}
-
-		layerDescriptor := ocipush.DescriptorForComposeFile("image-digests.yaml", yaml)
-		layers = append(layers, ocipush.Pushable{
-			Descriptor: layerDescriptor,
-			Data:       yaml,
-		})
-	}
-
-	w := progress.ContextWriter(ctx)
-	w.Event(progress.Event{
-		ID:     repository,
-		Text:   "publishing",
-		Status: progress.Working,
-	})
-	if !s.dryRun {
-		err = ocipush.PushManifest(ctx, resolver, named, layers, options.OCIVersion)
-		if err != nil {
-			w.Event(progress.Event{
-				ID:     repository,
-				Text:   "publishing",
-				Status: progress.Error,
-			})
-			return err
-		}
-	}
-	w.Event(progress.Event{
-		ID:     repository,
-		Text:   "published",
-		Status: progress.Done,
-	})
-	return nil
+	return Run(ctx, func(ctx context.Context) error {
+		return publish.New(publishBackend{s}).Publish(ctx, project, repository, options)
+	}, "publish", s.events)
 }
 
-func (s *composeService) generateImageDigestsOverride(ctx context.Context, project *types.Project) ([]byte, error) {
-	project, err := project.WithProfiles([]string{"*"})
-	if err != nil {
-		return nil, err
-	}
-	project, err = project.WithImagesResolved(ImageDigestResolver(ctx, s.configFile(), s.apiClient()))
-	if err != nil {
-		return nil, err
-	}
-	override := types.Project{
-		Services: types.Services{},
-	}
-	for name, service := range project.Services {
-		override.Services[name] = types.ServiceConfig{
-			Image: service.Image,
-		}
-	}
-	return override.MarshalYAML()
+// publishBackend is the engine of a composeService, as internal/publish sees it.
+type publishBackend struct {
+	s *composeService
+}
+
+func (b publishBackend) DistributionAPI() client.DistributionAPIClient {
+	return b.s.apiClient()
+}
+
+func (b publishBackend) SystemAPI() client.SystemAPIClient {
+	return b.s.apiClient()
+}
+
+func (b publishBackend) AuthProvider() registry.AuthProvider {
+	return b.s.authProvider()
+}
+
+func (b publishBackend) Events() api.EventProcessor {
+	return b.s.events
+}
+
+func (b publishBackend) DryRun() bool {
+	return b.s.dryRun
+}
+
+func (b publishBackend) Prompt(ctx context.Context, message string, defaultValue bool) (bool, error) {
+	return b.s.prompt(ctx, message, defaultValue)
+}
+
+// Push must stay the unexported push: Publish already runs inside the "publish"
+// bracket, and the public Push would open a second one.
+func (b publishBackend) Push(ctx context.Context, project *types.Project, options api.PushOptions) error {
+	return b.s.push(ctx, project, options)
 }

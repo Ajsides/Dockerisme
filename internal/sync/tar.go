@@ -29,12 +29,12 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"sync"
 
-	"github.com/hashicorp/go-multierror"
+	"github.com/moby/go-archive"
+	"github.com/moby/moby/api/types/container"
 
-	"github.com/compose-spec/compose-go/v2/types"
-	moby "github.com/docker/docker/api/types"
-	"github.com/docker/docker/pkg/archive"
+	"github.com/docker/compose/v5/internal/concurrency"
 )
 
 type archiveEntry struct {
@@ -44,7 +44,7 @@ type archiveEntry struct {
 }
 
 type LowLevelClient interface {
-	ContainersForService(ctx context.Context, projectName string, serviceName string) ([]moby.Container, error)
+	ContainersForService(ctx context.Context, projectName string, serviceName string) ([]container.Summary, error)
 
 	Exec(ctx context.Context, containerID string, cmd []string, in io.Reader) error
 	Untar(ctx context.Context, id string, reader io.ReadCloser) error
@@ -54,19 +54,24 @@ type Tar struct {
 	client LowLevelClient
 
 	projectName string
+	// maxConcurrency bounds concurrent per-container sync calls. <=0
+	// (including the Go zero-value) leaves it unlimited, since
+	// errgroup.SetLimit(0) means "allow zero goroutines", not "unlimited".
+	maxConcurrency int
 }
 
 var _ Syncer = &Tar{}
 
-func NewTar(projectName string, client LowLevelClient) *Tar {
+func NewTar(projectName string, client LowLevelClient, maxConcurrency int) *Tar {
 	return &Tar{
-		projectName: projectName,
-		client:      client,
+		projectName:    projectName,
+		client:         client,
+		maxConcurrency: maxConcurrency,
 	}
 }
 
-func (t *Tar) Sync(ctx context.Context, service types.ServiceConfig, paths []PathMapping) error {
-	containers, err := t.client.ContainersForService(ctx, t.projectName, service.Name)
+func (t *Tar) Sync(ctx context.Context, service string, paths []*PathMapping) error {
+	containers, err := t.client.ContainersForService(ctx, t.projectName, service)
 	if err != nil {
 		return err
 	}
@@ -74,36 +79,92 @@ func (t *Tar) Sync(ctx context.Context, service types.ServiceConfig, paths []Pat
 	var pathsToCopy []PathMapping
 	var pathsToDelete []string
 	for _, p := range paths {
-		if _, err := os.Stat(p.HostPath); err != nil && errors.Is(err, fs.ErrNotExist) {
+		if _, err := os.Stat(p.HostPath); err == nil {
+			pathsToCopy = append(pathsToCopy, *p)
+		} else if errors.Is(err, fs.ErrNotExist) {
 			pathsToDelete = append(pathsToDelete, p.ContainerPath)
 		} else {
-			pathsToCopy = append(pathsToCopy, p)
+			return fmt.Errorf("stat %q: %w", p.HostPath, err)
 		}
 	}
 
-	var deleteCmd []string
-	if len(pathsToDelete) != 0 {
-		deleteCmd = append([]string{"rm", "-rf"}, pathsToDelete...)
-	}
-	var eg multierror.Group
+	deleteCmds := deleteCommands(pathsToDelete)
+
+	// no fail-fast: every container's errors are collected, so the context the
+	// group derives is not used.
+	eg, _ := concurrency.NewErrgroup(ctx, t.maxConcurrency)
+	var (
+		errMu sync.Mutex
+		errs  = make([]error, 0, len(containers)*2) // max 2 errs per container
+	)
+
 	for i := range containers {
 		containerID := containers[i].ID
-		tarReader := tarArchive(pathsToCopy)
+		tarReader := tarArchive(pathsToCopy, keepImpliedDirectories)
 
 		eg.Go(func() error {
-			if len(deleteCmd) != 0 {
+			for _, deleteCmd := range deleteCmds {
 				if err := t.client.Exec(ctx, containerID, deleteCmd, nil); err != nil {
-					return fmt.Errorf("deleting paths in %s: %w", containerID, err)
+					errMu.Lock()
+					errs = append(errs, fmt.Errorf("deleting paths in %s: %w", containerID, err))
+					errMu.Unlock()
+					break
 				}
 			}
 
 			if err := t.client.Untar(ctx, containerID, tarReader); err != nil {
-				return fmt.Errorf("copying files to %s: %w", containerID, err)
+				// The engine answers with a plain 500, so the message is the only discriminator.
+				if !strings.Contains(err.Error(), "cannot overwrite non-directory") {
+					errMu.Lock()
+					errs = append(errs, fmt.Errorf("copying files to %s: %w", containerID, err))
+					errMu.Unlock()
+					return nil
+				}
+
+				// A directory header for a path the container resolves through a symlink makes
+				// the engine reject the whole copy, so retry without the headers the archive's
+				// own entries already imply. That archive is a strict subset of the one that
+				// just failed, so sending it again is safe.
+				retry := tarArchive(pathsToCopy, dropImpliedDirectories)
+				if retryErr := t.client.Untar(ctx, containerID, retry); retryErr != nil {
+					errMu.Lock()
+					errs = append(errs, fmt.Errorf("copying files to %s: %w", containerID, errors.Join(err, retryErr)))
+					errMu.Unlock()
+				}
 			}
-			return nil
+			return nil // don't fail-fast; collect all errors
 		})
 	}
-	return eg.Wait().ErrorOrNil()
+
+	_ = eg.Wait()
+	return errors.Join(errs...)
+}
+
+// maxDeleteArgsSize caps the arguments of each `rm` exec, well below Linux's default
+// 2 MiB ARG_MAX: above it the exec fails with "argument list too long".
+const maxDeleteArgsSize = 128 * 1024
+
+// deleteCommands splits the paths into `rm -rf` commands of at most maxDeleteArgsSize.
+func deleteCommands(paths []string) [][]string {
+	var cmds [][]string
+	var cmd []string
+	size := 0
+	for _, p := range paths {
+		if len(cmd) > 2 && size+len(p)+1 > maxDeleteArgsSize {
+			cmds = append(cmds, cmd)
+			cmd = nil
+		}
+		if cmd == nil {
+			cmd = []string{"rm", "-rf"}
+			size = len("rm") + 1 + len("-rf") + 1
+		}
+		cmd = append(cmd, p)
+		size += len(p) + 1
+	}
+	if cmd != nil {
+		cmds = append(cmds, cmd)
+	}
+	return cmds
 }
 
 type ArchiveBuilder struct {
@@ -125,7 +186,7 @@ func (a *ArchiveBuilder) Close() error {
 }
 
 // ArchivePathsIfExist creates a tar archive of all local files in `paths`. It quietly skips any paths that don't exist.
-func (a *ArchiveBuilder) ArchivePathsIfExist(paths []PathMapping) error {
+func (a *ArchiveBuilder) ArchivePathsIfExist(paths []PathMapping, dropImpliedDirs bool) error {
 	// In order to handle overlapping syncs, we
 	// 1) collect all the entries,
 	// 2) de-dupe them, with last-one-wins semantics
@@ -147,6 +208,9 @@ func (a *ArchiveBuilder) ArchivePathsIfExist(paths []PathMapping) error {
 	}
 
 	entries = dedupeEntries(entries)
+	if dropImpliedDirs {
+		entries = withoutImpliedDirectories(entries)
+	}
 	for _, entry := range entries {
 		err := a.writeEntry(entry)
 		if err != nil {
@@ -230,7 +294,7 @@ func (a *ArchiveBuilder) writeEntry(entry archiveEntry) error {
 	return nil
 }
 
-// tarPath writes the given source path into tarWriter at the given dest (recursively for directories).
+// entriesForPath writes the given source path into tarWriter at the given dest (recursively for directories).
 // e.g. tarring my_dir --> dest d: d/file_a, d/file_b
 // If source path does not exist, quietly skips it and returns no err
 func (a *ArchiveBuilder) entriesForPath(localPath, containerPath string) ([]archiveEntry, error) {
@@ -304,11 +368,17 @@ func (a *ArchiveBuilder) entriesForPath(localPath, containerPath string) ([]arch
 	return result, nil
 }
 
-func tarArchive(ops []PathMapping) io.ReadCloser {
+// Whether tarArchive keeps the header of a directory the archive itself fills with entries.
+const (
+	keepImpliedDirectories = false
+	dropImpliedDirectories = true
+)
+
+func tarArchive(ops []PathMapping, dropImpliedDirs bool) io.ReadCloser {
 	pr, pw := io.Pipe()
 	go func() {
 		ab := NewArchiveBuilder(pw)
-		err := ab.ArchivePathsIfExist(ops)
+		err := ab.ArchivePathsIfExist(ops, dropImpliedDirs)
 		if err != nil {
 			_ = pw.CloseWithError(fmt.Errorf("adding files to tar: %w", err))
 		} else {
@@ -322,6 +392,28 @@ func tarArchive(ops []PathMapping) io.ReadCloser {
 		}
 	}()
 	return pr
+}
+
+// withoutImpliedDirectories removes the header of every directory the archive already fills with
+// entries: the engine creates those while extracting, while an explicit header makes it reject the
+// whole copy when the container resolves that path through a symlink. A directory nothing else
+// would create - an empty one - keeps its header.
+//
+// The engine creates them with ImpliedDirectoryMode and its own root uid/gid rather than the host's,
+// so this is a fallback for a copy that already failed, never the first attempt.
+func withoutImpliedDirectories(entries []archiveEntry) []archiveEntry {
+	holdsEntries := make(map[string]bool, len(entries))
+	for _, entry := range entries {
+		holdsEntries[path.Dir(path.Clean(entry.header.Name))] = true
+	}
+	result := make([]archiveEntry, 0, len(entries))
+	for _, entry := range entries {
+		if entry.header.Typeflag == tar.TypeDir && holdsEntries[path.Clean(entry.header.Name)] {
+			continue
+		}
+		result = append(result, entry)
+	}
+	return result
 }
 
 // Dedupe the entries with last-entry-wins semantics.

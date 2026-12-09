@@ -1,5 +1,4 @@
 //go:build !windows
-// +build !windows
 
 /*
    Copyright 2020 Docker Compose CLI authors
@@ -23,4 +22,9 @@ import "github.com/tilt-dev/fsnotify"
 
 func MaybeIncreaseBufferSize(w *fsnotify.Watcher) {
 	// Not needed on non-windows
+}
+
+func setRecursive(_ *fsnotify.Watcher) (bool, error) {
+	// SetRecursive is only supported on Windows.
+	return false, nil
 }

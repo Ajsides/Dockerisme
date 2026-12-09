@@ -22,20 +22,24 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"os"
-	"sort"
+	"slices"
 	"strings"
 
 	"github.com/compose-spec/compose-go/v2/cli"
+	"github.com/compose-spec/compose-go/v2/loader"
 	"github.com/compose-spec/compose-go/v2/template"
 	"github.com/compose-spec/compose-go/v2/types"
 	"github.com/docker/cli/cli/command"
-	"github.com/docker/compose/v2/cmd/formatter"
+	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
-	"gopkg.in/yaml.v3"
+	"go.yaml.in/yaml/v4"
 
-	"github.com/docker/compose/v2/pkg/api"
-	"github.com/docker/compose/v2/pkg/compose"
+	"github.com/docker/compose/v5/cmd/formatter"
+	"github.com/docker/compose/v5/internal/confighash"
+	"github.com/docker/compose/v5/pkg/api"
+	"github.com/docker/compose/v5/pkg/compose"
 )
 
 type configOptions struct {
@@ -47,29 +51,46 @@ type configOptions struct {
 	noInterpolate       bool
 	noNormalize         bool
 	noResolvePath       bool
+	noResolveEnv        bool
 	services            bool
 	volumes             bool
+	networks            bool
+	models              bool
 	profiles            bool
 	images              bool
 	hash                string
 	noConsistency       bool
 	variables           bool
 	environment         bool
+	lockImageDigests    bool
 }
 
-func (o *configOptions) ToProject(ctx context.Context, dockerCli command.Cli, services []string, po ...cli.ProjectOptionsFn) (*types.Project, error) {
-	po = append(po, o.ToProjectOptions()...)
-	project, _, err := o.ProjectOptions.ToProject(ctx, dockerCli, services, po...)
+// ToProject always warns: every config subcommand renders the resolved
+// model to the user, so any unsupported-attribute finding is relevant here.
+func (o *configOptions) ToProject(ctx context.Context, dockerCli command.Cli, backend api.ProjectLoader, services []string, po ...cli.ProjectOptionsFn) (*types.Project, error) {
+	po = append(po, o.toProjectOptionsFns()...)
+	project, _, err := o.ProjectOptions.ToProject(ctx, dockerCli, backend, services, warnUnsupportedAttributes, po...)
 	return project, err
 }
 
+// loadProject loads the project the config subcommand reports on, with a Compose
+// service of its own to resolve it.
+func (o *configOptions) loadProject(ctx context.Context, dockerCli command.Cli, services []string, po ...cli.ProjectOptionsFn) (*types.Project, error) {
+	backend, err := compose.NewComposeService(dockerCli)
+	if err != nil {
+		return nil, err
+	}
+	return o.ToProject(ctx, dockerCli, backend, services, po...)
+}
+
 func (o *configOptions) ToModel(ctx context.Context, dockerCli command.Cli, services []string, po ...cli.ProjectOptionsFn) (map[string]any, error) {
-	po = append(po, o.ToProjectOptions()...)
+	po = append(po, o.toProjectOptionsFns()...)
 	return o.ProjectOptions.ToModel(ctx, dockerCli, services, po...)
 }
 
-func (o *configOptions) ToProjectOptions() []cli.ProjectOptionsFn {
-	return []cli.ProjectOptionsFn{
+// toProjectOptionsFns converts config options to cli.ProjectOptionsFn
+func (o *configOptions) toProjectOptionsFns() []cli.ProjectOptionsFn {
+	fns := []cli.ProjectOptionsFn{
 		cli.WithInterpolation(!o.noInterpolate),
 		cli.WithResolvedPaths(!o.noResolvePath),
 		cli.WithNormalization(!o.noNormalize),
@@ -77,6 +98,10 @@ func (o *configOptions) ToProjectOptions() []cli.ProjectOptionsFn {
 		cli.WithDefaultProfiles(o.Profiles...),
 		cli.WithDiscardEnvFile,
 	}
+	if o.noResolveEnv {
+		fns = append(fns, cli.WithoutEnvironmentResolution)
+	}
+	return fns
 }
 
 func configCommand(p *ProjectOptions, dockerCli command.Cli) *cobra.Command {
@@ -84,9 +109,8 @@ func configCommand(p *ProjectOptions, dockerCli command.Cli) *cobra.Command {
 		ProjectOptions: p,
 	}
 	cmd := &cobra.Command{
-		Aliases: []string{"convert"}, // for backward compatibility with Cloud integrations
-		Use:     "config [OPTIONS] [SERVICE...]",
-		Short:   "Parse, resolve and render compose file in canonical format",
+		Use:   "config [OPTIONS] [SERVICE...]",
+		Short: "Parse, resolve and render compose file in canonical format",
 		PreRunE: Adapt(func(ctx context.Context, args []string) error {
 			if opts.quiet {
 				devnull, err := os.Open(os.DevNull)
@@ -98,6 +122,9 @@ func configCommand(p *ProjectOptions, dockerCli command.Cli) *cobra.Command {
 			if p.Compatibility {
 				opts.noNormalize = true
 			}
+			if opts.lockImageDigests {
+				opts.resolveImageDigests = true
+			}
 			return nil
 		}),
 		RunE: Adapt(func(ctx context.Context, args []string) error {
@@ -106,6 +133,12 @@ func configCommand(p *ProjectOptions, dockerCli command.Cli) *cobra.Command {
 			}
 			if opts.volumes {
 				return runVolumes(ctx, dockerCli, opts)
+			}
+			if opts.networks {
+				return runNetworks(ctx, dockerCli, opts)
+			}
+			if opts.models {
+				return runModels(ctx, dockerCli, opts)
 			}
 			if opts.hash != "" {
 				return runHash(ctx, dockerCli, opts)
@@ -123,21 +156,28 @@ func configCommand(p *ProjectOptions, dockerCli command.Cli) *cobra.Command {
 				return runEnvironment(ctx, dockerCli, opts, args)
 			}
 
+			if opts.Format == "" {
+				opts.Format = "yaml"
+			}
 			return runConfig(ctx, dockerCli, opts, args)
 		}),
 		ValidArgsFunction: completeServiceNames(dockerCli, p),
 	}
 	flags := cmd.Flags()
-	flags.StringVar(&opts.Format, "format", "yaml", "Format the output. Values: [yaml | json]")
+	flags.StringVar(&opts.Format, "format", "", "Format the output. Values: [yaml | json]")
 	flags.BoolVar(&opts.resolveImageDigests, "resolve-image-digests", false, "Pin image tags to digests")
+	flags.BoolVar(&opts.lockImageDigests, "lock-image-digests", false, "Produces an override file with image digests")
 	flags.BoolVarP(&opts.quiet, "quiet", "q", false, "Only validate the configuration, don't print anything")
 	flags.BoolVar(&opts.noInterpolate, "no-interpolate", false, "Don't interpolate environment variables")
 	flags.BoolVar(&opts.noNormalize, "no-normalize", false, "Don't normalize compose model")
 	flags.BoolVar(&opts.noResolvePath, "no-path-resolution", false, "Don't resolve file paths")
 	flags.BoolVar(&opts.noConsistency, "no-consistency", false, "Don't check model consistency - warning: may produce invalid Compose output")
+	flags.BoolVar(&opts.noResolveEnv, "no-env-resolution", false, "Don't resolve service env files")
 
 	flags.BoolVar(&opts.services, "services", false, "Print the service names, one per line.")
 	flags.BoolVar(&opts.volumes, "volumes", false, "Print the volume names, one per line.")
+	flags.BoolVar(&opts.networks, "networks", false, "Print the network names, one per line.")
+	flags.BoolVar(&opts.models, "models", false, "Print the model names, one per line.")
 	flags.BoolVar(&opts.profiles, "profiles", false, "Print the profile names, one per line.")
 	flags.BoolVar(&opts.images, "images", false, "Print the image names, one per line.")
 	flags.StringVar(&opts.hash, "hash", "", "Print the service config hash, one per line.")
@@ -163,7 +203,7 @@ func runConfig(ctx context.Context, dockerCli command.Cli, opts configOptions, s
 	}
 
 	if !opts.noInterpolate {
-		content = escapeDollarSign(content)
+		content = bytes.ReplaceAll(content, []byte{'$'}, []byte{'$', '$'})
 	}
 
 	if opts.quiet {
@@ -178,7 +218,12 @@ func runConfig(ctx context.Context, dockerCli command.Cli, opts configOptions, s
 }
 
 func runConfigInterpolate(ctx context.Context, dockerCli command.Cli, opts configOptions, services []string) ([]byte, error) {
-	project, err := opts.ToProject(ctx, dockerCli, services)
+	backend, err := compose.NewComposeService(dockerCli)
+	if err != nil {
+		return nil, err
+	}
+
+	project, err := opts.ToProject(ctx, dockerCli, backend, services)
 	if err != nil {
 		return nil, err
 	}
@@ -190,11 +235,23 @@ func runConfigInterpolate(ctx context.Context, dockerCli command.Cli, opts confi
 		}
 	}
 
+	if !opts.noResolveEnv {
+		project, err = project.WithServicesEnvironmentResolved(true)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	if !opts.noConsistency {
 		err := project.CheckContainerNameUnicity()
 		if err != nil {
 			return nil, err
 		}
+	}
+
+	if opts.lockImageDigests {
+		warnHooksNotLockable(project)
+		project = imagesOnly(project)
 	}
 
 	var content []byte
@@ -212,7 +269,43 @@ func runConfigInterpolate(ctx context.Context, dockerCli command.Cli, opts confi
 	return content, nil
 }
 
+// imagesOnly return project with all attributes removed but service.images and `type: image` volumes
+func imagesOnly(project *types.Project) *types.Project {
+	digests := types.Services{}
+	for name, config := range project.Services {
+		service := types.ServiceConfig{
+			ContainerSpec: types.ContainerSpec{Image: config.Image},
+		}
+		for _, vol := range config.Volumes {
+			if vol.Type == types.VolumeTypeImage {
+				service.Volumes = append(service.Volumes, vol)
+			}
+		}
+		digests[name] = service
+	}
+	var jobDigests types.Jobs
+	if len(project.Jobs) > 0 {
+		jobDigests = types.Jobs{}
+	}
+	for name, config := range project.Jobs {
+		job := types.JobConfig{
+			ContainerSpec: types.ContainerSpec{Image: config.Image},
+		}
+		for _, vol := range config.Volumes {
+			if vol.Type == types.VolumeTypeImage {
+				job.Volumes = append(job.Volumes, vol)
+			}
+		}
+		jobDigests[name] = job
+	}
+	project = &types.Project{Services: digests, Jobs: jobDigests}
+	return project
+}
+
 func runConfigNoInterpolate(ctx context.Context, dockerCli command.Cli, opts configOptions, services []string) ([]byte, error) {
+	if len(services) > 0 {
+		logrus.Warn("service filtering is not applied when --no-interpolate is set, the full model will be rendered")
+	}
 	// we can't use ToProject, so the model we render here is only partially resolved
 	model, err := opts.ToModel(ctx, dockerCli, services)
 	if err != nil {
@@ -226,56 +319,243 @@ func runConfigNoInterpolate(ctx context.Context, dockerCli command.Cli, opts con
 		}
 	}
 
+	if opts.lockImageDigests {
+		warnModelHooksNotLockable(model)
+		lockModel(model)
+	}
+
 	return formatModel(model, opts.Format)
 }
 
-func resolveImageDigests(ctx context.Context, dockerCli command.Cli, model map[string]any) (err error) {
-	// create a pseudo-project so we can rely on WithImagesResolved to resolve images
+// hook sequences are appended when compose files are merged, so a lock override
+// cannot pin a hook image without duplicating the hook: the lock file leaves
+// pre_start hooks out, and their images stay unpinned once merged
+const hooksNotLockableWarning = "service %q: pre_start hook images are not pinned in the override file produced by --lock-image-digests, use the full --resolve-image-digests output to pin them"
+
+func warnHooksNotLockable(project *types.Project) {
+	for name, service := range project.Services {
+		for _, hook := range service.PreStart {
+			if hook.Image != "" {
+				logrus.Warnf(hooksNotLockableWarning, name)
+				break
+			}
+		}
+	}
+}
+
+func warnModelHooksNotLockable(model map[string]any) {
+	services, ok := model["services"].(map[string]any)
+	if !ok {
+		return
+	}
+	for name, s := range services {
+		service, ok := s.(map[string]any)
+		if !ok {
+			continue
+		}
+		for _, hook := range preStartHooks(service) {
+			if image, ok := hook["image"].(string); ok && image != "" {
+				logrus.Warnf(hooksNotLockableWarning, name)
+				break
+			}
+		}
+	}
+}
+
+// lockModel removes from model all attributes but service/job images and `type: image` volumes
+func lockModel(model map[string]any) {
+	for key, e := range model {
+		if key != "services" && key != "jobs" {
+			delete(model, key)
+			continue
+		}
+		for _, s := range e.(map[string]any) {
+			service := s.(map[string]any)
+			for key := range service {
+				switch key {
+				case "image":
+				case "volumes":
+					if volumes := imageVolumes(service); len(volumes) > 0 {
+						// write back as []any to keep the raw-model volumes type unchanged
+						filtered := make([]any, len(volumes))
+						for i, volume := range volumes {
+							filtered[i] = volume
+						}
+						service["volumes"] = filtered
+					} else {
+						delete(service, "volumes")
+					}
+				default:
+					delete(service, key)
+				}
+			}
+		}
+	}
+}
+
+func resolveImageDigests(ctx context.Context, dockerCli command.Cli, model map[string]any) error {
+	_, hasServices := model["services"].(map[string]any)
+	_, hasJobs := model["jobs"].(map[string]any)
+	if !hasServices && !hasJobs {
+		// both are optional at the top level of the compose model
+		return nil
+	}
+	if hasServices {
+		if err := resolveServiceImageDigests(ctx, dockerCli, model); err != nil {
+			return err
+		}
+	}
+	if hasJobs {
+		if err := resolveJobImageDigests(ctx, dockerCli, model); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func resolveServiceImageDigests(ctx context.Context, dockerCli command.Cli, model map[string]any) error {
+	// create a pseudo-project so we can rely on WithImagesResolved to resolve images,
+	// pre_start hook images and `type: image` volume sources, keyed by the actual
+	// service names so the resolved digests can be folded back into the raw model below
 	p := &types.Project{
 		Services: types.Services{},
 	}
 	services := model["services"].(map[string]any)
 	for name, s := range services {
 		service := s.(map[string]any)
-		if image, ok := service["image"]; ok {
-			p.Services[name] = types.ServiceConfig{
-				Image: image.(string),
-			}
+		config := types.ServiceConfig{}
+		if image, ok := service["image"].(string); ok {
+			config.Image = image
 		}
+		for _, hook := range preStartHooks(service) {
+			image, _ := hook["image"].(string)
+			config.PreStart = append(config.PreStart, types.PreStartHook{ContainerSpec: types.ContainerSpec{Image: image}})
+		}
+		for _, volume := range imageVolumes(service) {
+			source, _ := volume["source"].(string)
+			config.Volumes = append(config.Volumes, types.ServiceVolumeConfig{
+				Type:   types.VolumeTypeImage,
+				Source: source,
+			})
+		}
+		p.Services[name] = config
 	}
 
-	p, err = p.WithImagesResolved(compose.ImageDigestResolver(ctx, dockerCli.ConfigFile(), dockerCli.Client()))
+	p, err := p.WithImagesResolved(compose.ImageDigestResolver(ctx, dockerCli.ConfigFile(), dockerCli.Client()))
 	if err != nil {
 		return err
 	}
 
-	// Collect image resolved with digest and update model accordingly
+	// update model with image and volume-source references resolved with digest;
+	// fields absent from the resolved pseudo-project (empty Image / Source) are left untouched
 	for name, s := range services {
 		service := s.(map[string]any)
 		config := p.Services[name]
 		if config.Image != "" {
 			service["image"] = config.Image
 		}
-		services[name] = service
+		for i, hook := range preStartHooks(service) {
+			if image := config.PreStart[i].Image; image != "" {
+				hook["image"] = image
+			}
+		}
+		for i, volume := range imageVolumes(service) {
+			if source := config.Volumes[i].Source; source != "" {
+				volume["source"] = source
+			}
+		}
 	}
-	model["services"] = services
 	return nil
+}
+
+// resolveJobImageDigests mirrors resolveServiceImageDigests for model["jobs"].
+// WithImagesResolved only walks a project's Services, so jobs are dressed as
+// services in their own pseudo-project -- keyed by job name, which can't
+// collide with an actual service since the two are never mixed here -- then
+// the resolved digests are folded back into the raw job models.
+func resolveJobImageDigests(ctx context.Context, dockerCli command.Cli, model map[string]any) error {
+	jobsAsServices := &types.Project{Services: types.Services{}}
+	jobs := model["jobs"].(map[string]any)
+	for name, j := range jobs {
+		job := j.(map[string]any)
+		config := types.ServiceConfig{}
+		if image, ok := job["image"].(string); ok {
+			config.Image = image
+		}
+		for _, volume := range imageVolumes(job) {
+			source, _ := volume["source"].(string)
+			config.Volumes = append(config.Volumes, types.ServiceVolumeConfig{
+				Type:   types.VolumeTypeImage,
+				Source: source,
+			})
+		}
+		jobsAsServices.Services[name] = config
+	}
+
+	jobsAsServices, err := jobsAsServices.WithImagesResolved(compose.ImageDigestResolver(ctx, dockerCli.ConfigFile(), dockerCli.Client()))
+	if err != nil {
+		return err
+	}
+
+	for name, j := range jobs {
+		job := j.(map[string]any)
+		config := jobsAsServices.Services[name]
+		if config.Image != "" {
+			job["image"] = config.Image
+		}
+		for i, volume := range imageVolumes(job) {
+			if source := config.Volumes[i].Source; source != "" {
+				volume["source"] = source
+			}
+		}
+	}
+	return nil
+}
+
+// preStartHooks returns the pre_start hook declarations of a service raw model
+func preStartHooks(service map[string]any) []map[string]any {
+	hooks, ok := service["pre_start"].([]any)
+	if !ok {
+		return nil
+	}
+	var result []map[string]any
+	for _, h := range hooks {
+		if hook, ok := h.(map[string]any); ok {
+			result = append(result, hook)
+		}
+	}
+	return result
+}
+
+// imageVolumes returns the `type: image` volume declarations of a service raw model
+func imageVolumes(service map[string]any) []map[string]any {
+	volumes, ok := service["volumes"].([]any)
+	if !ok {
+		return nil
+	}
+	var images []map[string]any
+	for _, v := range volumes {
+		volume, ok := v.(map[string]any)
+		if ok && volume["type"] == types.VolumeTypeImage {
+			images = append(images, volume)
+		}
+	}
+	return images
 }
 
 func formatModel(model map[string]any, format string) (content []byte, err error) {
 	switch format {
 	case "json":
-		content, err = json.MarshalIndent(model, "", "  ")
+		return json.MarshalIndent(model, "", "  ")
 	case "yaml":
 		buf := bytes.NewBuffer([]byte{})
 		encoder := yaml.NewEncoder(buf)
 		encoder.SetIndent(2)
 		err = encoder.Encode(model)
-		content = buf.Bytes()
+		return buf.Bytes(), err
 	default:
 		return nil, fmt.Errorf("unsupported format %q", format)
 	}
-	return
 }
 
 func runServices(ctx context.Context, dockerCli command.Cli, opts configOptions) error {
@@ -295,7 +575,7 @@ func runServices(ctx context.Context, dockerCli command.Cli, opts configOptions)
 		return nil
 	}
 
-	project, err := opts.ToProject(ctx, dockerCli, nil, cli.WithoutEnvironmentResolution)
+	project, err := opts.loadProject(ctx, dockerCli, nil, cli.WithoutEnvironmentResolution)
 	if err != nil {
 		return err
 	}
@@ -308,7 +588,7 @@ func runServices(ctx context.Context, dockerCli command.Cli, opts configOptions)
 }
 
 func runVolumes(ctx context.Context, dockerCli command.Cli, opts configOptions) error {
-	project, err := opts.ToProject(ctx, dockerCli, nil, cli.WithoutEnvironmentResolution)
+	project, err := opts.loadProject(ctx, dockerCli, nil, cli.WithoutEnvironmentResolution)
 	if err != nil {
 		return err
 	}
@@ -318,12 +598,44 @@ func runVolumes(ctx context.Context, dockerCli command.Cli, opts configOptions) 
 	return nil
 }
 
+func runNetworks(ctx context.Context, dockerCli command.Cli, opts configOptions) error {
+	project, err := opts.loadProject(ctx, dockerCli, nil, cli.WithoutEnvironmentResolution)
+	if err != nil {
+		return err
+	}
+	for n := range project.Networks {
+		_, _ = fmt.Fprintln(dockerCli.Out(), n)
+	}
+	return nil
+}
+
+func runModels(ctx context.Context, dockerCli command.Cli, opts configOptions) error {
+	project, err := opts.loadProject(ctx, dockerCli, nil, cli.WithoutEnvironmentResolution)
+	if err != nil {
+		return err
+	}
+	for _, model := range project.Models {
+		if model.Model != "" {
+			_, _ = fmt.Fprintln(dockerCli.Out(), model.Model)
+		}
+	}
+	return nil
+}
+
 func runHash(ctx context.Context, dockerCli command.Cli, opts configOptions) error {
 	var services []string
 	if opts.hash != "*" {
 		services = append(services, strings.Split(opts.hash, ",")...)
 	}
-	project, err := opts.ToProject(ctx, dockerCli, nil, cli.WithoutEnvironmentResolution)
+
+	project, err := opts.loadProject(ctx, dockerCli, nil, cli.WithoutEnvironmentResolution)
+	if err != nil {
+		return err
+	}
+
+	// narrow the project to the services being hashed, so a broken env_file
+	// or platforms on an unrelated service doesn't prevent hashing the requested ones
+	project, err = project.WithSelectedServices(services, types.IgnoreDependencies)
 	if err != nil {
 		return err
 	}
@@ -332,22 +644,22 @@ func runHash(ctx context.Context, dockerCli command.Cli, opts configOptions) err
 		return err
 	}
 
-	if len(services) == 0 {
-		services = project.ServiceNames()
+	if !opts.noResolveEnv {
+		// containers are created from a project with service environment
+		// resolved (env_file merged into environment), so hash the same content
+		project, err = project.WithServicesEnvironmentResolved(true)
+		if err != nil {
+			return err
+		}
 	}
 
-	sorted := services
-	sort.Slice(sorted, func(i, j int) bool {
-		return sorted[i] < sorted[j]
-	})
-
-	for _, name := range sorted {
+	for _, name := range project.ServiceNames() {
 		s, err := project.GetService(name)
 		if err != nil {
 			return err
 		}
 
-		hash, err := compose.ServiceHash(s)
+		hash, err := confighash.ServiceHash(s)
 		if err != nil {
 			return err
 		}
@@ -358,7 +670,8 @@ func runHash(ctx context.Context, dockerCli command.Cli, opts configOptions) err
 
 func runProfiles(ctx context.Context, dockerCli command.Cli, opts configOptions, services []string) error {
 	set := map[string]struct{}{}
-	project, err := opts.ToProject(ctx, dockerCli, services, cli.WithoutEnvironmentResolution)
+
+	project, err := opts.loadProject(ctx, dockerCli, services)
 	if err != nil {
 		return err
 	}
@@ -367,39 +680,60 @@ func runProfiles(ctx context.Context, dockerCli command.Cli, opts configOptions,
 			set[p] = struct{}{}
 		}
 	}
-	profiles := make([]string, 0, len(set))
-	for p := range set {
-		profiles = append(profiles, p)
-	}
-	sort.Strings(profiles)
-	for _, p := range profiles {
+	for _, p := range slices.Sorted(maps.Keys(set)) {
 		_, _ = fmt.Fprintln(dockerCli.Out(), p)
 	}
 	return nil
 }
 
 func runConfigImages(ctx context.Context, dockerCli command.Cli, opts configOptions, services []string) error {
-	project, err := opts.ToProject(ctx, dockerCli, services, cli.WithoutEnvironmentResolution)
+	project, err := opts.loadProject(ctx, dockerCli, services)
 	if err != nil {
 		return err
 	}
 
 	for _, s := range project.Services {
-		_, _ = fmt.Fprintln(dockerCli.Out(), api.GetImageNameOrDefault(s, project.Name))
+		// pure resource provider: no image reference to list
+		pure := s.Provider != nil && s.Image == "" && s.Build == nil
+		if !pure {
+			_, _ = fmt.Fprintln(dockerCli.Out(), api.GetImageNameOrDefault(s, project.Name))
+		}
+		for _, img := range api.GetDependentImages(s, project.Name) {
+			_, _ = fmt.Fprintln(dockerCli.Out(), img)
+		}
+	}
+	for name, j := range project.Jobs {
+		job := types.ServiceConfig{Name: name, ContainerSpec: j.ContainerSpec}
+		_, _ = fmt.Fprintln(dockerCli.Out(), api.GetImageNameOrDefault(job, project.Name))
+		for _, img := range api.GetDependentImages(job, project.Name) {
+			_, _ = fmt.Fprintln(dockerCli.Out(), img)
+		}
 	}
 	return nil
 }
 
 func runVariables(ctx context.Context, dockerCli command.Cli, opts configOptions, services []string) error {
+	if len(services) > 0 {
+		logrus.Warn("service filtering is not applied when --variables is set, variables from the full model will be rendered")
+	}
 	opts.noInterpolate = true
-	model, err := opts.ToModel(ctx, dockerCli, services, cli.WithoutEnvironmentResolution)
+	model, err := opts.ToModel(ctx, dockerCli, services, cli.WithoutEnvironmentResolution, cli.WithLoadOptions(loader.WithSkipValidation))
 	if err != nil {
 		return err
 	}
 
 	variables := template.ExtractVariables(model, template.DefaultPattern)
 
-	return formatter.Print(variables, "", dockerCli.Out(), func(w io.Writer) {
+	if opts.Format == "yaml" {
+		result, err := yaml.Marshal(variables)
+		if err != nil {
+			return err
+		}
+		fmt.Print(string(result))
+		return nil
+	}
+
+	return formatter.Print(variables, opts.Format, dockerCli.Out(), func(w io.Writer) {
 		for name, variable := range variables {
 			_, _ = fmt.Fprintf(w, "%s\t%t\t%s\t%s\n", name, variable.Required, variable.DefaultValue, variable.PresenceValue)
 		}
@@ -407,7 +741,7 @@ func runVariables(ctx context.Context, dockerCli command.Cli, opts configOptions
 }
 
 func runEnvironment(ctx context.Context, dockerCli command.Cli, opts configOptions, services []string) error {
-	project, err := opts.ToProject(ctx, dockerCli, services)
+	project, err := opts.loadProject(ctx, dockerCli, services)
 	if err != nil {
 		return err
 	}
@@ -416,10 +750,4 @@ func runEnvironment(ctx context.Context, dockerCli command.Cli, opts configOptio
 		fmt.Println(v)
 	}
 	return nil
-}
-
-func escapeDollarSign(marshal []byte) []byte {
-	dollar := []byte{'$'}
-	escDollar := []byte{'$', '$'}
-	return bytes.ReplaceAll(marshal, dollar, escDollar)
 }

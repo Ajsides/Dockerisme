@@ -17,19 +17,41 @@ package compose
 
 import (
 	"context"
+	"maps"
+	"slices"
 
 	"github.com/compose-spec/compose-go/v2/types"
-	"github.com/docker/compose/v2/internal/tracing"
-	"github.com/docker/compose/v2/pkg/api"
-	"github.com/docker/compose/v2/pkg/progress"
+
+	"github.com/docker/compose/v5/internal/tracing"
+	"github.com/docker/compose/v5/pkg/api"
 )
 
 func (s *composeService) Scale(ctx context.Context, project *types.Project, options api.ScaleOptions) error {
-	return progress.Run(ctx, tracing.SpanWrapFunc("project/scale", tracing.ProjectOptions(ctx, project), func(ctx context.Context) error {
-		err := s.create(ctx, project, api.CreateOptions{Services: options.Services})
+	if err := options.Validate(); err != nil {
+		return err
+	}
+	return Run(ctx, tracing.SpanWrapFunc("project/scale", tracing.ProjectOptions(ctx, project), func(ctx context.Context) error {
+		if err := applyReplicas(project, options.Replicas); err != nil {
+			return err
+		}
+		services := options.Services
+		if len(services) == 0 {
+			services = slices.Collect(maps.Keys(options.Replicas))
+		}
+		return s.createAndStart(ctx, project, api.CreateOptions{Services: services})
+	}), "scale", s.events)
+}
+
+// applyReplicas applies the requested replica counts to the project model,
+// which is what the convergence performed by create/start acts upon.
+func applyReplicas(project *types.Project, replicas map[string]int) error {
+	for name, scale := range replicas {
+		service, err := project.GetService(name)
 		if err != nil {
 			return err
 		}
-		return s.start(ctx, project.Name, api.StartOptions{Project: project, Services: options.Services}, nil)
-	}), s.stdinfo())
+		service.SetScale(scale)
+		project.Services[name] = service
+	}
+	return nil
 }

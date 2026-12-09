@@ -1,9 +1,5 @@
 # Contributing to Docker
 
-Want to hack on Docker? Awesome!  We have a contributor's guide that explains
-[setting up a Docker development environment and the contribution
-process](https://docs.docker.com/contribute/overview/).
-
 This page contains information about reporting issues as well as some tips and
 guidelines useful to experienced open source contributors. Finally, make sure
 you read our [community guidelines](#docker-community-guidelines) before you
@@ -16,6 +12,8 @@ start participating.
   - [Reporting security issues](#reporting-security-issues)
   - [Reporting other issues](#reporting-other-issues)
   - [Quick contribution tips and guidelines](#quick-contribution-tips-and-guidelines)
+    - [AI-assisted contributions](#ai-assisted-contributions)
+    - [No contribution farming](#no-contribution-farming)
     - [Pull requests are always welcome](#pull-requests-are-always-welcome)
     - [Talking to other Docker users and contributors](#talking-to-other-docker-users-and-contributors)
     - [Conventions](#conventions)
@@ -45,7 +43,7 @@ A great way to contribute to the project is to send a detailed report when you
 encounter an issue. We always appreciate a well-written, thorough bug report,
 and will thank you for it!
 
-Check that [our issue database](https://github.com/docker/compose/labels/Docker%20Compose%20V2)
+Check that [our issue database](https://github.com/docker/compose/issues)
 doesn't already include that problem or suggestion before submitting an issue.
 If you find a match, you can use the "subscribe" button to get notified of
 updates. Do *not* leave random "+1" or "I have this too" comments, as they
@@ -66,7 +64,7 @@ When sending lengthy log files, consider posting them as a gist
 Don't forget to remove sensitive data from your log files before posting (you
 can replace those parts with "REDACTED").
 
-_Note:_ 
+_Note:_
 Maintainers might request additional information to diagnose an issue,
 if initial reporter doesn't answer within a reasonable delay (a few weeks),
 issue will be closed.
@@ -75,11 +73,47 @@ issue will be closed.
 
 This section gives the experienced contributor some tips and guidelines.
 
+### AI-assisted contributions
+
+Docker Compose follows the shared [Moby/Docker AI usage policy](https://github.com/moby/.github/blob/main/AI_POLICY.md),
+synced into [AI_POLICY.md](AI_POLICY.md) by an automated workflow. That file is
+a floor, not a ceiling - this section is where Compose tightens it.
+
+**Required for all AI-assisted PRs**:
+- **Disclose** the AI tool used (GitHub Copilot, Claude Code, ChatGPT, Cursor, etc.)
+- **Link to an approved issue** - only submit PRs for issues labeled `status/approved`;
+  drive-by PRs that don't reference one will be closed
+- **Test thoroughly** - run `make test`, `make lint`, `make fmt`, and relevant
+  E2E tests. Don't let AI write code for a platform or environment you don't
+  have access to test yourself
+- **Follow existing patterns** - read [AGENTS.md](AGENTS.md) and match nearby code
+- **Understand your code** - you must be able to explain every line
+- **Remove `AI_AGENT_DISCLOSURE.md` before opening the PR** - some agents create
+  this file as a checkpoint marking work that hasn't been independently reviewed
+  yet; review the change yourself, then delete it. An automated check blocks
+  merge while it's present
+- **Stick around** - a merge isn't the finish line; follow up on review comments
+  and fix regressions afterwards
+
+**PRs that don't follow these rules will be closed.** Contributors who repeatedly
+ignore this policy may be banned from the repository.
+
+If you're still learning, we encourage writing the code yourself rather than
+relying on AI - you'll get better feedback that way. See
+[AI_POLICY.md](AI_POLICY.md) for the full shared policy, including why this
+isn't an anti-AI stance.
+
+### No contribution farming
+
+Contribution farming is forbidden - see [No contribution farming](AI_POLICY.md#no-contribution-farming)
+in AI_POLICY.md for what that covers and why. This applies regardless of
+whether AI was involved.
+
 ### Pull requests are always welcome
 
 Not sure if that typo is worth a pull request? Found a bug and know how to fix
-it? Do it! We will appreciate it. Any significant change, like adding a backend,
-should be documented as
+it? Do it! We will appreciate it. Any significant change, like a new feature or
+a significant behavior change, should be documented as
 [a GitHub issue](https://github.com/docker/compose/issues)
 before anybody starts working on it.
 
@@ -95,7 +129,7 @@ don't get discouraged!
   <tr>
     <td>Community Slack</td>
     <td>
-      The Docker Community has a dedicated Slack chat to discuss features and issues.  You can sign-up <a href="https://www.docker.com/docker-community" target="_blank">with this link</a>.
+      The Docker Community has a dedicated Slack chat to discuss features and issues.  You can sign-up <a href="https://www.docker.com/community/" target="_blank">with this link</a>.
     </td>
   </tr>
   <tr>
@@ -107,10 +141,10 @@ don't get discouraged!
     </td>
   </tr>
   <tr>
-    <td>Twitter</td>
+    <td>X (Twitter)</td>
     <td>
-      You can follow <a href="https://twitter.com/docker/" target="_blank">Docker's Twitter feed</a>
-      to get updates on our products. You can also tweet us questions or just
+      You can follow <a href="https://x.com/docker" target="_blank">Docker on X</a>
+      to get updates on our products. You can also post us questions or just
       share blogs or stories.
     </td>
   </tr>
@@ -118,7 +152,7 @@ don't get discouraged!
     <td>Stack Overflow</td>
     <td>
       Stack Overflow has over 17000 Docker questions listed. We regularly
-      monitor <a href="https://stackoverflow.com/search?tab=newest&q=docker" target="_blank">Docker questions</a>
+      monitor <a href="https://stackoverflow.com/questions/tagged/docker" target="_blank">Docker questions</a>
       and so do many other knowledgeable Docker users.
     </td>
   </tr>
@@ -141,16 +175,24 @@ available. Run the full test suite, both unit tests and e2e tests on your
 branch before submitting a pull request. See [BUILDING.md](BUILDING.md) for
 instructions to build and run tests.
 
+Before opening a pull request, run `make validate` to catch common issues that
+would fail CI: out-of-sync `go.mod`/`go.sum`, missing documentation updates,
+and license headers.
+
 Write clean code. Universally formatted code promotes ease of writing, reading,
-and maintenance. Always run `gofmt -s -w file.go` on each changed file before
-committing your changes. Most editors have plug-ins that do this automatically.
+and maintenance. Formatting is enforced by `golangci-lint` (using `gofumpt`);
+run `golangci-lint run ./...` or `make lint` before committing. Most editors
+have plug-ins that apply formatting automatically.
 
 Pull request descriptions should be as clear as possible and include a reference
-to all the issues that they address.
+to all the issues that they address. Explain both **what** changed and **why**
+the change was necessary. If you used AI assistance, include a disclosure
+(see [AI_POLICY.md](AI_POLICY.md)).
 
-Commit messages must start with a capitalized and short summary (max. 50 chars)
-written in the imperative, followed by an optional, more detailed explanatory
-text which is separated from the summary by an empty line.
+We recommend following the [conventional commits](https://www.conventionalcommits.org/)
+format (`type(scope): summary`, e.g. `fix(watch): handle symlinked directories`)
+as it is increasingly adopted across the project. An optional body can follow
+after a blank line to explain the *why* behind the change.
 
 Code review comments may be added to your pull request. Discuss, then make the
 suggested modifications and push additional commits to your feature branch. Post
@@ -160,8 +202,8 @@ but the reviewers are notified only when you comment.
 Pull requests must be cleanly rebased on top of the base branch without multiple branches
 mixed into the PR.
 
-**Git tip**: If your PR no longer merges cleanly, use `rebase master` in your
-feature branch to update your pull request rather than `merge master`.
+**Git tip**: If your PR no longer merges cleanly, use `rebase main` in your
+feature branch to update your pull request rather than `merge main`.
 
 Before you make a pull request, squash your commits into logical units of work
 using `git rebase -i` and `git push -f`. A logical unit of work is a consistent
@@ -180,27 +222,23 @@ Include an issue reference like `Closes #XXXX` or `Fixes #XXXX` in the pull
 request description that closes an issue. Including references automatically
 closes the issue on a merge.
 
-Please do not add yourself to the `AUTHORS` file, as it is regenerated regularly
-from the Git history.
-
 Please see the [Coding Style](#coding-style) for further guidelines.
 
 ### Merge approval
 
-Docker maintainers use LGTM (Looks Good To Me) in comments on the code review to
+Docker maintainers use the GitHub review system (Approve / Request changes) to
 indicate acceptance.
 
-A change requires at least 2 LGTMs from the maintainers of each
-component affected.
+A change requires at least 1 approval from a maintainer before it can be
+merged.
 
-For more details, see the [MAINTAINERS](MAINTAINERS) page.
 
 ### Sign your work
 
 The sign-off is a simple line at the end of the explanation for the patch. Your
 signature certifies that you wrote the patch or otherwise have the right to pass
 it on as an open-source patch. The rules are pretty simple: if you can certify
-the below (from [developercertificate.org](http://developercertificate.org/)):
+the below (from [developercertificate.org](https://developercertificate.org/)):
 
 ```
 Developer Certificate of Origin
@@ -252,7 +290,7 @@ commit automatically with `git commit -s`.
 ### How can I become a maintainer?
 
 The procedures for adding new maintainers are explained in the global
-[MAINTAINERS](https://github.com/docker/opensource/blob/master/MAINTAINERS)
+[MAINTAINERS](https://github.com/docker/opensource/blob/main/MAINTAINERS)
 file in the
 [https://github.com/docker/opensource/](https://github.com/docker/opensource/)
 repository.
@@ -307,13 +345,14 @@ mind when nudging others to comply.
 
 The rules:
 
-1. All code should be formatted with `gofmt -s`.
-2. All code should pass the default levels of
-   [`golint`](https://github.com/golang/lint).
+1. All code should be formatted with `gofumpt` (enforced via `golangci-lint`).
+2. All code should pass [`golangci-lint`](https://golangci-lint.run/) using the
+   project's `.golangci.yml` configuration. Run `make lint` to check locally.
 3. All code should follow the guidelines covered in [Effective
-   Go](http://golang.org/doc/effective_go.html) and [Go Code Review
-   Comments](https://github.com/golang/go/wiki/CodeReviewComments).
-4. Include code comments. Tell us the why, the history and the context.
+   Go](https://go.dev/doc/effective_go) and [Go Code Review
+   Comments](https://go.dev/wiki/CodeReviewComments).
+4. Include code comments. Tell us the why and the context — as statements
+   about current behavior, not history (see [Legibility](#legibility)).
 5. Document _all_ declarations and methods, even private ones. Declare
    expectations, caveats and anything else that may be important. If a type
    gets exported, having the comments already there will ensure it's ready.
@@ -333,7 +372,24 @@ The rules:
 10. Even though we call these "rules" above, they are actually just
     guidelines. Since you've read all the rules, you now know that.
 
+### Legibility
+
+Coding agents and new contributors navigate this codebase by reading it
+locally: file names, doc comments, option structs and error messages are
+their map. A signpost that lies produces plausible-looking regressions, so
+keep the map truthful:
+
+1. Comments state behavior, not history. "Matching the previous
+   `ensureNetwork` behavior" becomes meaningless — then misleading — the day
+   the referenced code is deleted. Say what the code guarantees instead;
+   history belongs in the commit message.
+2. Never justify code by pointing at deleted code, commit hashes, or line
+   numbers in other files: they go stale silently.
+3. A file's name and doc comment describe what it contains today. When the
+   concept a file was named after moves out or disappears, rename the file.
+4. Error messages name a remedy that actually exists today.
+
 If you are having trouble getting into the mood of idiomatic Go, we recommend
-reading through [Effective Go](https://golang.org/doc/effective_go.html). The
-[Go Blog](https://blog.golang.org) is also a great resource. Drinking the
+reading through [Effective Go](https://go.dev/doc/effective_go). The
+[Go Blog](https://go.dev/blog/) is also a great resource. Drinking the
 kool-aid is a lot easier than going thirsty.

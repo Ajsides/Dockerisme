@@ -18,36 +18,58 @@ package compose
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
-	"github.com/docker/compose/v2/pkg/api"
+	"github.com/moby/moby/client"
 	"golang.org/x/sync/errgroup"
+
+	"github.com/docker/compose/v5/pkg/api"
 )
 
 func (s *composeService) Wait(ctx context.Context, projectName string, options api.WaitOptions) (int64, error) {
+	if s.dryRun {
+		// dry-run never starts a real container, so there is nothing for
+		// wait to observe: refuse upfront instead of racing the fake API
+		// client into a misleading "no containers" error.
+		return 0, errors.New("wait is not supported in dry-run mode")
+	}
 	containers, err := s.getContainers(ctx, projectName, oneOffInclude, false, options.Services...)
 	if err != nil {
 		return 0, err
 	}
 	if len(containers) == 0 {
+		// The condition wait observes — container no longer running — may
+		// already hold: a target that exited between up and this listing (a
+		// fast run, or a service long finished) is a SATISFIED wait, not an
+		// error; ContainerWait below returns its recorded exit code
+		// immediately. The second listing runs only when no container is
+		// running so a stale exited one-off can never short-circuit a wait
+		// that has live containers to observe.
+		containers, err = s.getContainers(ctx, projectName, oneOffInclude, true, options.Services...)
+		if err != nil {
+			return 0, err
+		}
+	}
+	if len(containers) == 0 {
 		return 0, fmt.Errorf("no containers for project %q", projectName)
 	}
 
+	// ContainerWait blocks until the container exits, so it must not be
+	// bound by --parallel: capping concurrency here would serialize waits
+	// that are meant to run together (same rationale as waitDependencies).
 	eg, waitCtx := errgroup.WithContext(ctx)
 	var statusCode int64
-	for _, c := range containers {
-		c := c
+	for _, ctr := range containers {
 		eg.Go(func() error {
 			var err error
-			resultC, errC := s.dockerCli.Client().ContainerWait(waitCtx, c.ID, "")
-
+			res := s.apiClient().ContainerWait(waitCtx, ctr.ID, client.ContainerWaitOptions{})
 			select {
-			case result := <-resultC:
-				_, _ = fmt.Fprintf(s.dockerCli.Out(), "container %q exited with status code %d\n", c.ID, result.StatusCode)
+			case result := <-res.Result:
+				_, _ = fmt.Fprintf(s.stdout(), "container %q exited with status code %d\n", ctr.ID, result.StatusCode)
 				statusCode = result.StatusCode
-			case err = <-errC:
+			case err = <-res.Error:
 			}
-
 			return err
 		})
 	}

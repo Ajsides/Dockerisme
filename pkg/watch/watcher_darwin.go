@@ -1,5 +1,4 @@
-//go:build darwin
-// +build darwin
+//go:build fsnotify
 
 /*
    Copyright 2020 Docker Compose CLI authors
@@ -23,11 +22,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
-	pathutil "github.com/docker/compose/v2/internal/paths"
 	"github.com/fsnotify/fsevents"
-	"github.com/sirupsen/logrus"
+
+	pathutil "github.com/docker/compose/v5/internal/paths"
 )
 
 // A file watcher optimized for Darwin.
@@ -38,8 +38,8 @@ type fseventNotify struct {
 	errors chan error
 	stop   chan struct{}
 
-	pathsWereWatching map[string]interface{}
-	ignore            PathMatcher
+	pathsWereWatching map[string]any
+	closeOnce         sync.Once
 }
 
 func (d *fseventNotify) loop() {
@@ -62,14 +62,6 @@ func (d *fseventNotify) loop() {
 					continue
 				}
 
-				ignore, err := d.ignore.Matches(e.Path)
-				if err != nil {
-					logrus.Infof("Error matching path %q: %v", e.Path, err)
-				} else if ignore {
-					logrus.Tracef("Ignoring event for path: %v", e.Path)
-					continue
-				}
-
 				d.events <- NewFileEvent(e.Path)
 			}
 		}
@@ -81,7 +73,7 @@ func (d *fseventNotify) initAdd(name string) {
 	d.stream.Paths = append(d.stream.Paths, name)
 
 	if d.pathsWereWatching == nil {
-		d.pathsWereWatching = make(map[string]interface{})
+		d.pathsWereWatching = make(map[string]any)
 	}
 	d.pathsWereWatching[name] = struct{}{}
 }
@@ -91,21 +83,26 @@ func (d *fseventNotify) Start() error {
 		return nil
 	}
 
+	d.closeOnce = sync.Once{}
+
 	numberOfWatches.Add(int64(len(d.stream.Paths)))
 
-	d.stream.Start() //nolint:errcheck // FIXME(thaJeztah): should this return an error?
-
+	err := d.stream.Start()
+	if err != nil {
+		return err
+	}
 	go d.loop()
-
 	return nil
 }
 
 func (d *fseventNotify) Close() error {
-	numberOfWatches.Add(int64(-len(d.stream.Paths)))
+	d.closeOnce.Do(func() {
+		numberOfWatches.Add(int64(-len(d.stream.Paths)))
 
-	d.stream.Stop()
-	close(d.errors)
-	close(d.stop)
+		d.stream.Stop()
+		close(d.errors)
+		close(d.stop)
+	})
 
 	return nil
 }
@@ -118,9 +115,8 @@ func (d *fseventNotify) Errors() chan error {
 	return d.errors
 }
 
-func newWatcher(paths []string, ignore PathMatcher) (Notify, error) {
+func newWatcher(paths []string) (Notify, error) {
 	dw := &fseventNotify{
-		ignore: ignore,
 		stream: &fsevents.EventStream{
 			Latency: 50 * time.Millisecond,
 			Flags:   fsevents.FileEvents | fsevents.IgnoreSelf,

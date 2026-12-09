@@ -26,7 +26,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/stretchr/testify/require"
+	"gotest.tools/v3/assert"
 )
 
 func TestDontWatchEachFile(t *testing.T) {
@@ -56,8 +56,8 @@ func TestDontWatchEachFile(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	for i := 0; i < 100; i++ {
-		f.WriteFile(f.JoinPath(initialDir, fmt.Sprintf("%d", i)), "initial data")
+	for i := range 100 {
+		f.WriteFile(f.JoinPath(initialDir, strconv.Itoa(i)), "initial data")
 	}
 
 	f.watch(watched)
@@ -79,8 +79,8 @@ func TestDontWatchEachFile(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	for i := 0; i < 100; i++ {
-		f.WriteFile(f.JoinPath(inplaceDir, fmt.Sprintf("%d", i)), "inplace data")
+	for i := range 100 {
+		f.WriteFile(f.JoinPath(inplaceDir, strconv.Itoa(i)), "inplace data")
 	}
 
 	f.fsync()
@@ -98,8 +98,8 @@ func TestDontWatchEachFile(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	for i := 0; i < 100; i++ {
-		f.WriteFile(f.JoinPath(stagedDir, fmt.Sprintf("%d", i)), "staged data")
+	for i := range 100 {
+		f.WriteFile(f.JoinPath(stagedDir, strconv.Itoa(i)), "staged data")
 	}
 
 	if err := os.Rename(staged, f.JoinPath(watched, "staged")); err != nil {
@@ -113,9 +113,9 @@ func TestDontWatchEachFile(t *testing.T) {
 	f.events = nil
 
 	n, err := inotifyNodes()
-	require.NoError(t, err)
+	assert.NilError(t, err)
 	if n > 10 {
-		t.Fatalf("watching more than 10 files: %d", n)
+		t.Fatal("watching more than 10 files:", n)
 	}
 }
 
@@ -146,14 +146,53 @@ func TestDontRecurseWhenWatchingParentsOfNonExistentFiles(t *testing.T) {
 	f.watch(filepath.Join(watched, ".tiltignore"))
 
 	excludedDir := f.JoinPath(watched, "excluded")
-	for i := 0; i < 10; i++ {
-		f.WriteFile(f.JoinPath(excludedDir, fmt.Sprintf("%d", i), "data.txt"), "initial data")
+	for i := range 10 {
+		f.WriteFile(f.JoinPath(excludedDir, strconv.Itoa(i), "data.txt"), "initial data")
 	}
 	f.fsync()
 
 	n, err := inotifyNodes()
-	require.NoError(t, err)
+	assert.NilError(t, err)
 	if n > 5 {
-		t.Fatalf("watching more than 5 files: %d", n)
+		t.Fatal("watching more than 5 files:", n)
+	}
+}
+
+// A directory the current user cannot read costs us visibility into that
+// subtree, but it must not prevent the rest of the tree from being watched.
+//
+// Uses a real unreadable directory, so it is skipped as root and covers
+// nothing in CI. See watcher_naive_walk_test.go for the unit tests.
+func TestWatchRecursivelySkipsUnreadableDir(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("permission semantics differ on windows")
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses the permission bit this test relies on")
+	}
+
+	root := t.TempDir()
+	unreadable := filepath.Join(root, "unreadable")
+	if err := os.MkdirAll(filepath.Join(unreadable, "inner"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "watched.txt"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(unreadable, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(unreadable, 0o755) })
+
+	if _, err := os.ReadDir(unreadable); err == nil {
+		t.Skip("could not make the directory unreadable in this environment")
+	}
+
+	notify, err := NewWatcher([]string{root})
+	assert.NilError(t, err)
+	t.Cleanup(func() { _ = notify.Close() })
+
+	if err := notify.Start(); err != nil {
+		t.Fatalf("Start() must not fail because of an unreadable directory: %v", err)
 	}
 }

@@ -19,30 +19,17 @@ package compose
 import (
 	"context"
 
-	"github.com/docker/compose/v2/internal/desktop"
-	"github.com/docker/compose/v2/internal/experimental"
-	"github.com/sirupsen/logrus"
+	"github.com/docker/compose/v5/internal/desktop"
 )
 
-func (s *composeService) SetDesktopClient(cli *desktop.Client) {
-	s.desktopCli = cli
+// isDesktopIntegrationActive returns true when Docker Desktop is the active engine.
+func (s *composeService) isDesktopIntegrationActive(ctx context.Context) (bool, error) {
+	endpoint, err := desktop.Endpoint(ctx, s.apiClient())
+	return endpoint != "", err
 }
 
-func (s *composeService) SetExperiments(experiments *experimental.State) {
-	s.experiments = experiments
-}
-
-func (s *composeService) manageDesktopFileSharesEnabled(ctx context.Context) bool {
-	if !s.isDesktopIntegrationActive() {
-		return false
-	}
-
-	// synchronized file share support in Docker Desktop is dependent upon
-	// a variety of factors (settings, OS, etc), which this endpoint abstracts
-	fileSharesConfig, err := s.desktopCli.GetFileSharesConfig(ctx)
-	if err != nil {
-		logrus.Debugf("Failed to retrieve file shares config: %v", err)
-		return false
-	}
-	return fileSharesConfig.Active && fileSharesConfig.Compose.ManageBindMounts
+// isDesktopFeatureActive checks whether a Docker Desktop feature flag is
+// enabled. Returns false silently when Desktop is not running or unreachable.
+func (s *composeService) isDesktopFeatureActive(ctx context.Context, feature string) bool {
+	return desktop.IsFeatureActive(ctx, s.apiClient(), feature)
 }

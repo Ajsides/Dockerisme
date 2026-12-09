@@ -12,7 +12,7 @@
 #   See the License for the specific language governing permissions and
 #   limitations under the License.
 
-PKG := github.com/docker/compose/v2
+PKG := github.com/docker/compose/v5
 VERSION ?= $(shell git describe --match 'v[0-9]*' --dirty='.m' --always --tags)
 
 GO_LDFLAGS ?= -w -X ${PKG}/internal.Version=${VERSION}
@@ -32,6 +32,8 @@ endif
 BUILD_FLAGS?=
 TEST_FLAGS?=
 E2E_TEST?=
+E2E_PARALLEL_PLUGIN?=4
+E2E_STANDALONE_PARALLEL?=4
 ifneq ($(E2E_TEST),)
 	TEST_FLAGS:=$(TEST_FLAGS) -run '$(E2E_TEST)'
 endif
@@ -42,6 +44,12 @@ ifneq ($(EXCLUDE_E2E_TESTS),)
 endif
 
 BUILDX_CMD ?= docker buildx
+
+# Pinned so that a new upstream release cannot break the build without a change
+# in this repository. Keep GOTESTSUM_VERSION in sync with the Dockerfile.
+GOTESTSUM_VERSION ?= v1.13.0
+GOFUMPT_VERSION ?= v0.12.0
+GOTESTSUM = go run gotest.tools/gotestsum@$(GOTESTSUM_VERSION)
 
 # DESTDIR overrides the output path for binaries and other artifacts
 # this is used by docker/docker-ce-packaging for the apt/rpm builds,
@@ -62,11 +70,11 @@ build:
 
 .PHONY: binary
 binary:
-	$(BUILDX_CMD) bake binary
+	BUILD_TAGS="$(GO_BUILDTAGS)" $(BUILDX_CMD) bake binary
 
 .PHONY: binary-with-coverage
 binary-with-coverage:
-	$(BUILDX_CMD) bake binary-with-coverage
+	BUILD_TAGS="$(GO_BUILDTAGS)" $(BUILDX_CMD) bake binary-with-coverage
 
 .PHONY: install
 install: binary
@@ -74,12 +82,12 @@ install: binary
 	install $(or $(DESTDIR),./bin/build)/docker-compose ~/.docker/cli-plugins/docker-compose
 
 .PHONY: e2e-compose
-e2e-compose: ## Run end to end local tests in plugin mode. Set E2E_TEST=TestName to run a single test
-	go run gotest.tools/gotestsum@latest --format testname --junitfile "/tmp/report/report.xml" -- -v $(TEST_FLAGS) -count=1 ./pkg/e2e
+e2e-compose: example-provider ## Run end to end local tests in plugin mode. Set E2E_TEST=TestName to run a single test
+	$(GOTESTSUM) --format testname --junitfile "/tmp/report/report.xml" -- -v $(TEST_FLAGS) -count=1 -parallel=$(E2E_PARALLEL_PLUGIN) -timeout 20m -tags e2e ./internal/e2e
 
 .PHONY: e2e-compose-standalone
 e2e-compose-standalone: ## Run End to end local tests in standalone mode. Set E2E_TEST=TestName to run a single test
-	go run gotest.tools/gotestsum@latest --format testname --junitfile "/tmp/report/report.xml" -- $(TEST_FLAGS) -v -count=1 -parallel=1 --tags=standalone ./pkg/e2e
+	$(GOTESTSUM) --format testname --junitfile "/tmp/report/report.xml" -- $(TEST_FLAGS) -v -count=1 -parallel=$(E2E_STANDALONE_PARALLEL) -timeout 20m --tags=e2e,standalone ./internal/e2e
 
 .PHONY: build-and-e2e-compose
 build-and-e2e-compose: build e2e-compose ## Compile the compose cli-plugin and run end to end local tests in plugin mode. Set E2E_TEST=TestName to run a single test
@@ -87,12 +95,20 @@ build-and-e2e-compose: build e2e-compose ## Compile the compose cli-plugin and r
 .PHONY: build-and-e2e-compose-standalone
 build-and-e2e-compose-standalone: build e2e-compose-standalone ## Compile the compose cli-plugin and run End to end local tests in standalone mode. Set E2E_TEST=TestName to run a single test
 
+.PHONY: example-provider
+example-provider: ## build example provider for e2e tests
+	go build -o bin/build/example-provider docs/examples/provider.go
+
+# mockgen is pinned to v0.4.0: the package mode introduced in v0.5 copies
+# parameter names from the mocked source, and moby's APIClient names its
+# variadic options `_`, which produces invalid Go code.
+MOCKGEN = go run go.uber.org/mock/mockgen@v0.4.0
+
 .PHONY: mocks
-mocks:
-	mockgen --version >/dev/null 2>&1 || go install go.uber.org/mock/mockgen@v0.4.0
-	mockgen -destination pkg/mocks/mock_docker_cli.go -package mocks github.com/docker/cli/cli/command Cli
-	mockgen -destination pkg/mocks/mock_docker_api.go -package mocks github.com/docker/docker/client APIClient
-	mockgen -destination pkg/mocks/mock_docker_compose_api.go -package mocks -source=./pkg/api/api.go Service
+mocks: ## Regenerate pkg/mocks
+	$(MOCKGEN) -destination pkg/mocks/mock_docker_cli.go -package mocks github.com/docker/cli/cli/command Cli
+	$(MOCKGEN) -destination pkg/mocks/mock_docker_api.go -package mocks github.com/moby/moby/client APIClient
+	$(MOCKGEN) -destination pkg/mocks/mock_docker_compose_api.go -package mocks -source=./pkg/api/api.go
 
 .PHONY: e2e
 e2e: e2e-compose e2e-compose-standalone ## Run end to end local tests in both modes. Set E2E_TEST=TestName to run a single test
@@ -108,6 +124,10 @@ cross: ## Compile the CLI for linux, darwin and windows
 test: ## Run unit tests
 	$(BUILDX_CMD) bake test
 
+.PHONY: relay-test
+relay-test: ## Run unit tests for the relay/ module
+	$(BUILDX_CMD) bake relay-test
+
 .PHONY: cache-clear
 cache-clear: ## Clear the builder cache
 	$(BUILDX_CMD) prune --force --filter type=exec.cachemount --filter=unused-for=24h
@@ -116,9 +136,13 @@ cache-clear: ## Clear the builder cache
 lint: ## run linter(s)
 	$(BUILDX_CMD) bake lint
 
+.PHONY: relay-lint
+relay-lint: ## run linter(s) for the relay/ module
+	$(BUILDX_CMD) bake relay-lint
+
 .PHONY: fmt
 fmt:
-	gofumpt --version >/dev/null 2>&1 || go install mvdan.cc/gofumpt@latest
+	gofumpt --version >/dev/null 2>&1 || go install mvdan.cc/gofumpt@$(GOFUMPT_VERSION)
 	gofumpt -w .
 
 .PHONY: docs
@@ -149,9 +173,13 @@ go-mod-tidy: ## Run go mod tidy in a container and output resulting go.mod and g
 validate-go-mod: ## Validate go.mod and go.sum are up-to-date
 	$(BUILDX_CMD) bake vendor-validate
 
-validate: validate-go-mod validate-headers validate-docs  ## Validate sources
+.PHONY: validate-mocks
+validate-mocks: ## Validate pkg/mocks is up-to-date with the mocked interfaces
+	$(BUILDX_CMD) bake mocks-validate
 
-pre-commit: validate check-dependencies lint build test e2e-compose
+validate: validate-go-mod validate-headers validate-docs validate-mocks  ## Validate sources
+
+pre-commit: validate check-dependencies lint relay-lint build test relay-test e2e-compose
 
 help: ## Show help
 	@echo Please specify a build target. The choices are:

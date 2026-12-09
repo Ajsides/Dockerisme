@@ -19,22 +19,97 @@ package api
 import (
 	"context"
 	"fmt"
+	"io"
+	"net"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
+	"github.com/compose-spec/compose-go/v2/cli"
 	"github.com/compose-spec/compose-go/v2/types"
+	"github.com/containerd/platforms"
 	"github.com/docker/cli/opts"
-	"github.com/docker/compose/v2/pkg/utils"
+	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/api/types/volume"
 )
 
-// Service manages a compose project
-type Service interface {
-	// Build executes the equivalent to a `compose build`
-	Build(ctx context.Context, project *types.Project, options BuildOptions) error
-	// Push executes the equivalent to a `compose push`
-	Push(ctx context.Context, project *types.Project, options PushOptions) error
-	// Pull executes the equivalent of a `compose pull`
-	Pull(ctx context.Context, project *types.Project, options PullOptions) error
+// LoadListener receives events during project loading.
+// Events include:
+//   - "extends": when a service extends another (metadata: service info)
+//   - "include": when including external compose files (metadata: {"path": StringList})
+//
+// Multiple listeners can be registered, and all will be notified of events.
+type LoadListener func(event string, metadata map[string]any)
+
+// ProjectLoadOptions configures how a Compose project should be loaded
+type ProjectLoadOptions struct {
+	// ProjectName to use, or empty to infer from directory
+	ProjectName string
+	// ConfigPaths are paths to compose files
+	ConfigPaths []string
+	// WorkingDir is the project directory
+	WorkingDir string
+	// EnvFiles are paths to .env files
+	EnvFiles []string
+	// Profiles to activate
+	Profiles []string
+	// Services narrows the loaded project to the named services and their
+	// dependencies, and enables the profiles they require (empty = all).
+	// This is where an operation's scope is decided: the Services fields of
+	// downstream option structs do not filter.
+	Services []string
+	// Offline mode disables remote resource loading
+	Offline bool
+	// All includes all resources (not just those used by services)
+	All bool
+	// Compatibility enables v1 compatibility mode
+	Compatibility bool
+
+	// ProjectOptionsFns are compose-go project options to apply.
+	// Use cli.WithInterpolation(false), cli.WithNormalization(false), etc.
+	// This is optional - pass nil or empty slice to use defaults.
+	ProjectOptionsFns []cli.ProjectOptionsFn
+
+	// LoadListeners receive events during project loading.
+	// All registered listeners will be notified of events.
+	// This is optional - pass nil or empty slice if not needed.
+	LoadListeners []LoadListener
+
+	// OnUnsupportedAttribute, when set, is invoked once during loading with
+	// every compose-file attribute detected as unsupported by this runtime
+	// outside Swarm mode. Detection only runs when this is set; leave nil to
+	// skip it entirely (e.g. for name-only project resolution).
+	OnUnsupportedAttribute func([]UnsupportedAttribute)
+
+	OCI OCIOptions
+}
+
+type OCIOptions struct {
+	InsecureRegistries []string
+}
+
+// Compose is the API interface one can use to programmatically use docker/compose in a third-party software
+// Use [compose.NewComposeService] to get an actual instance
+//
+// Methods act on the whole *types.Project they receive: to scope an operation
+// to a subset of services, narrow the project itself before calling — at load
+// time through ProjectLoadOptions.Services, or with
+// types.Project.WithSelectedServices. The Services fields found on some
+// option structs are not filters: they mark the services the user explicitly
+// named, and only drive side concerns (recreation policy, log scoping) as
+// documented on each field.
+type Compose interface {
+	Lifecycle
+	Inspector
+	ImageManager
+	Runner
+	Watcher
+	ProjectLoader
+}
+
+// Lifecycle groups the operations that create, run, change and remove a project's resources.
+type Lifecycle interface {
 	// Create executes the equivalent to a `compose create`
 	Create(ctx context.Context, project *types.Project, options CreateOptions) error
 	// Start executes the equivalent to a `compose start`
@@ -47,59 +122,135 @@ type Service interface {
 	Up(ctx context.Context, project *types.Project, options UpOptions) error
 	// Down executes the equivalent to a `compose down`
 	Down(ctx context.Context, projectName string, options DownOptions) error
-	// Logs executes the equivalent to a `compose logs`
-	Logs(ctx context.Context, projectName string, consumer LogConsumer, options LogOptions) error
-	// Ps executes the equivalent to a `compose ps`
-	Ps(ctx context.Context, projectName string, options PsOptions) ([]ContainerSummary, error)
-	// List executes the equivalent to a `docker stack ls`
-	List(ctx context.Context, options ListOptions) ([]Stack, error)
 	// Kill executes the equivalent to a `compose kill`
 	Kill(ctx context.Context, projectName string, options KillOptions) error
-	// RunOneOffContainer creates a service oneoff container and starts its dependencies
-	RunOneOffContainer(ctx context.Context, project *types.Project, opts RunOptions) (int, error)
-	// Remove executes the equivalent to a `compose rm`
-	Remove(ctx context.Context, projectName string, options RemoveOptions) error
-	// Exec executes a command in a running service container
-	Exec(ctx context.Context, projectName string, options RunOptions) (int, error)
-	// Attach STDIN,STDOUT,STDERR to a running service container
-	Attach(ctx context.Context, projectName string, options AttachOptions) error
-	// Copy copies a file/folder between a service container and the local filesystem
-	Copy(ctx context.Context, projectName string, options CopyOptions) error
 	// Pause executes the equivalent to a `compose pause`
 	Pause(ctx context.Context, projectName string, options PauseOptions) error
 	// UnPause executes the equivalent to a `compose unpause`
 	UnPause(ctx context.Context, projectName string, options PauseOptions) error
-	// Top executes the equivalent to a `compose top`
-	Top(ctx context.Context, projectName string, services []string) ([]ContainerProcSummary, error)
-	// Events executes the equivalent to a `compose events`
-	Events(ctx context.Context, projectName string, options EventsOptions) error
-	// Port executes the equivalent to a `compose port`
-	Port(ctx context.Context, projectName string, service string, port uint16, options PortOptions) (string, int, error)
-	// Publish executes the equivalent to a `compose publish`
-	Publish(ctx context.Context, project *types.Project, repository string, options PublishOptions) error
-	// Images executes the equivalent of a `compose images`
-	Images(ctx context.Context, projectName string, options ImagesOptions) ([]ImageSummary, error)
-	// MaxConcurrency defines upper limit for concurrent operations against engine API
-	MaxConcurrency(parallel int)
-	// DryRunMode defines if dry run applies to the command
-	DryRunMode(ctx context.Context, dryRun bool) (context.Context, error)
-	// Watch services' development context and sync/notify/rebuild/restart on changes
-	Watch(ctx context.Context, project *types.Project, services []string, options WatchOptions) error
-	// Viz generates a graphviz graph of the project services
-	Viz(ctx context.Context, project *types.Project, options VizOptions) (string, error)
+	// Scale sets the number of replicas of the selected services
+	// (ScaleOptions.Replicas) and converges the project to it, creating,
+	// removing and starting containers as needed
+	Scale(ctx context.Context, project *types.Project, options ScaleOptions) error
+	// Remove executes the equivalent to a `compose rm`
+	Remove(ctx context.Context, projectName string, options RemoveOptions) error
 	// Wait blocks until at least one of the services' container exits
 	Wait(ctx context.Context, projectName string, options WaitOptions) (int64, error)
-	// Scale manages numbers of container instances running per service
-	Scale(ctx context.Context, project *types.Project, options ScaleOptions) error
+}
+
+// Inspector groups the read-only operations that report on a project and its resources.
+type Inspector interface {
+	// Ps executes the equivalent to a `compose ps`
+	Ps(ctx context.Context, projectName string, options PsOptions) ([]ContainerSummary, error)
+	// List executes the equivalent to a `docker stack ls`
+	List(ctx context.Context, options ListOptions) ([]Stack, error)
+	// Top executes the equivalent to a `compose top`
+	Top(ctx context.Context, projectName string, services []string) ([]ContainerProcSummary, error)
+	// Ports executes the equivalent to a `compose port`
+	Ports(ctx context.Context, projectName string, service string, port uint16, options PortOptions) (PortPublishers, error)
+	// Images executes the equivalent of a `compose images`
+	Images(ctx context.Context, projectName string, options ImagesOptions) (map[string]ImageSummary, error)
+	// Volumes executes the equivalent to a `docker volume ls`
+	Volumes(ctx context.Context, project string, options VolumesOptions) ([]VolumesSummary, error)
+	// Events executes the equivalent to a `compose events`
+	Events(ctx context.Context, projectName string, options EventsOptions) error
+	// Logs executes the equivalent to a `compose logs`
+	Logs(ctx context.Context, projectName string, consumer LogConsumer, options LogOptions) error
+	// Viz generates a graphviz graph of the project services
+	Viz(ctx context.Context, project *types.Project, options VizOptions) (string, error)
+}
+
+// ImageManager groups the operations on the images of a project: building them and moving them to or from a registry.
+type ImageManager interface {
+	// Build executes the equivalent to a `compose build`
+	Build(ctx context.Context, project *types.Project, options BuildOptions) error
+	// Push executes the equivalent to a `compose push`
+	Push(ctx context.Context, project *types.Project, options PushOptions) error
+	// Pull executes the equivalent of a `compose pull`
+	Pull(ctx context.Context, project *types.Project, options PullOptions) error
+	// Publish executes the equivalent to a `compose publish`
+	Publish(ctx context.Context, project *types.Project, repository string, options PublishOptions) error
+}
+
+// Runner groups the operations that run, or interact with, a command in a service container.
+type Runner interface {
+	// RunOneOffContainer creates a service oneoff container and starts its dependencies
+	RunOneOffContainer(ctx context.Context, project *types.Project, opts RunOptions) (int, error)
+	// RunJob triggers a Run of the job on the engine's jobs API, starts its
+	// dependencies first, streams the logs and returns the Run's exit code
+	// (124 on timeout, 130 when cancelled). A manual job goes through
+	// CreateAndRun; a scheduled job is run as `up` or `create` registered it: an
+	// override in options, or a job the engine does not know, is an error. The job must already be in
+	// project.Services, the way the CLI materializes it, and options.Service
+	// must be name. options carries the same CLI overrides RunOneOffContainer
+	// accepts (User, Command, Entrypoint, WorkingDir, CapAdd/CapDrop,
+	// Environment, Labels, NoDeps). Name has no effect: the jobs API assigns the
+	// run container's identity itself. A manual job is registered under the
+	// project and job name and removed when its run ends, so concurrent runs of
+	// the same manual job are not supported: the first to end cancels the others.
+	// Detach is refused, a run is waited for;
+	// a dry run starts the dependencies and stops there. When the engine cannot
+	// run jobs, the error wraps ErrJobsNotSupported and nothing was done, so the
+	// caller can fall back to RunOneOffContainer.
+	RunJob(ctx context.Context, project *types.Project, name string, options RunOptions) (int, error)
+	// Exec executes a command in a running service container
+	Exec(ctx context.Context, projectName string, options ExecOptions) (int, error)
+	// Attach STDIN,STDOUT,STDERR to a running service container
+	Attach(ctx context.Context, projectName string, options AttachOptions) error
+	// Copy copies a file/folder between a service container and the local filesystem
+	Copy(ctx context.Context, projectName string, options CopyOptions) error
 	// Export a service container's filesystem as a tar archive
 	Export(ctx context.Context, projectName string, options ExportOptions) error
 	// Create a new image from a service container's changes
 	Commit(ctx context.Context, projectName string, options CommitOptions) error
+}
+
+// Watcher groups the development-loop operations.
+type Watcher interface {
+	// Watch services' development context and sync/notify/rebuild/restart on changes
+	Watch(ctx context.Context, project *types.Project, options WatchOptions) error
+}
+
+// ProjectLoader groups the operations that obtain a Compose project, from configuration files or from existing containers.
+type ProjectLoader interface {
+	// LoadProject loads and validates a Compose project from configuration files.
+	// Set ProjectLoadOptions.OnUnsupportedAttribute to also be notified of
+	// compose-file attributes accepted by the schema but not honored by this
+	// runtime outside Swarm mode.
+	LoadProject(ctx context.Context, options ProjectLoadOptions) (*types.Project, error)
 	// Generate generates a Compose Project from existing containers
 	Generate(ctx context.Context, options GenerateOptions) (*types.Project, error)
 }
 
+// UnsupportedAttribute reports a compose-file attribute that is accepted by
+// the schema but has no effect on this runtime outside Swarm mode.
+type UnsupportedAttribute struct {
+	Service string // service name; empty for project-scoped attributes
+	Path    string // dotted attribute path, e.g. "deploy.update_config.failure_action"
+	Reason  string // one-line human-readable explanation, ready to print as-is
+}
+
+func (u UnsupportedAttribute) String() string {
+	if u.Service == "" {
+		return fmt.Sprintf("%s: %s", u.Path, u.Reason)
+	}
+	return fmt.Sprintf("service %q: %s: %s", u.Service, u.Path, u.Reason)
+}
+
+type VolumesOptions struct {
+	Services []string
+}
+
+type VolumesSummary = volume.Volume
+
 type ScaleOptions struct {
+	// Replicas maps a service name to the number of replicas it must run.
+	// Scale applies these counts to the project model before converging it.
+	Replicas map[string]int
+	// Services selects the services whose containers may be recreated on
+	// configuration divergence while converging (see CreateOptions.Services);
+	// it does not scale anything by itself. When empty, it defaults to the
+	// keys of Replicas.
 	Services []string
 }
 
@@ -126,9 +277,10 @@ const WatchLogger = "#watch"
 
 // WatchOptions group options of the Watch API
 type WatchOptions struct {
-	Build *BuildOptions
-	LogTo LogConsumer
-	Prune bool
+	Build    *BuildOptions
+	LogTo    LogConsumer
+	Prune    bool
+	Services []string
 }
 
 // BuildOptions group options of the Build API
@@ -155,13 +307,25 @@ type BuildOptions struct {
 	Memory int64
 	// Builder name passed in the command line
 	Builder string
+	// Print don't actually run builder but print equivalent build config
+	Print bool
+	// Check let builder validate build configuration
+	Check bool
+	// Attestations enables attestation generation
+	Attestations bool
+	// Provenance generate a provenance attestation
+	Provenance string
+	// SBOM generate a SBOM attestation
+	SBOM string
+	// Out is the stream to write build progress
+	Out io.Writer
 }
 
 // Apply mutates project according to build options
 func (o BuildOptions) Apply(project *types.Project) error {
 	platform := project.Environment["DOCKER_DEFAULT_PLATFORM"]
 	for name, service := range project.Services {
-		if service.Image == "" && service.Build == nil {
+		if service.Provider == nil && service.Image == "" && service.Build == nil {
 			return fmt.Errorf("invalid service %q. Must specify either image or build", name)
 		}
 
@@ -169,13 +333,13 @@ func (o BuildOptions) Apply(project *types.Project) error {
 			continue
 		}
 		if platform != "" {
-			if len(service.Build.Platforms) > 0 && !utils.StringContains(service.Build.Platforms, platform) {
+			if len(service.Build.Platforms) > 0 && !slices.Contains(service.Build.Platforms, platform) {
 				return fmt.Errorf("service %q build.platforms does not support value set by DOCKER_DEFAULT_PLATFORM: %s", name, platform)
 			}
 			service.Platform = platform
 		}
 		if service.Platform != "" {
-			if len(service.Build.Platforms) > 0 && !utils.StringContains(service.Build.Platforms, service.Platform) {
+			if len(service.Build.Platforms) > 0 && !slices.Contains(service.Build.Platforms, service.Platform) {
 				return fmt.Errorf("service %q build configuration does not support platform: %s", name, service.Platform)
 			}
 		}
@@ -191,44 +355,74 @@ func (o BuildOptions) Apply(project *types.Project) error {
 // CreateOptions group options of the Create API
 type CreateOptions struct {
 	Build *BuildOptions
-	// Services defines the services user interacts with
+	// Services names the services the user explicitly targeted. It does NOT
+	// restrict what gets created — the whole project converges; narrow the
+	// project instead. Targeted services follow the Recreate policy, the
+	// others follow RecreateDependencies. Empty means every service is
+	// targeted.
 	Services []string
 	// Remove legacy containers for services that are not defined in the project
 	RemoveOrphans bool
 	// Ignore legacy containers for services that are not defined in the project
 	IgnoreOrphans bool
-	// Recreate define the strategy to apply on existing containers
+	// Recreate define the strategy to apply on existing containers: one of
+	// RecreateDiverged (the default, also used for ""), RecreateForce or
+	// RecreateNever. Any other value is rejected by Validate.
 	Recreate string
-	// RecreateDependencies define the strategy to apply on dependencies services
+	// RecreateDependencies define the strategy to apply on dependencies
+	// services, with the same values as Recreate.
 	RecreateDependencies string
-	// Inherit reuse anonymous volumes from previous container
+	// Inherit reuse anonymous volumes from previous container. Beware that
+	// the zero value (false) recreates the anonymous volumes of the containers
+	// that get recreated, like `up --renew-anon-volumes` does for them: set it
+	// to true to get what the CLI does by default.
 	Inherit bool
 	// Timeout set delay to wait for container to gracefully stop before sending SIGKILL
 	Timeout *time.Duration
 	// QuietPull makes the pulling process quiet
 	QuietPull bool
-	// AssumeYes assume "yes" as answer to all prompts and run non-interactively
-	AssumeYes bool
+	// SkipProviders skips provider services during convergence (e.g. watch rebuild)
+	SkipProviders bool
 }
 
 // StartOptions group options of the Start API
 type StartOptions struct {
-	// Project is the compose project used to define this app. Might be nil if user ran command just with project name
+	// Project is the compose project used to define this app. Might be nil if user ran command just with project name.
+	// Ignored by Up, which works on the project it is given.
 	Project *types.Project
-	// Attach to container and forward logs if not nil
+	// Attach receives the containers' logs during Up's foreground session.
+	// It doubles as the mode switch: when nil, Up returns once containers
+	// are started (detached mode); when set, Up keeps running the
+	// interactive session (log streaming, cascade, keyboard menu), which Wait
+	// ends once the services are running or healthy.
+	// Ignored by Start.
 	Attach LogConsumer
-	// AttachTo set the services to attach to
+	// AttachTo carries two unrelated meanings: for Start, the service names
+	// used to rebuild a project from container labels when Project is nil;
+	// for Up's foreground session, the services whose logs are streamed.
 	AttachTo []string
-	// OnExit defines behavior when a container stops
+	// OnExit defines behavior when a container stops. Honored by Up's
+	// foreground session only; ignored by Start.
 	OnExit Cascade
-	// ExitCodeFrom return exit code from specified service
+	// ExitCodeFrom reports the exit code of the specified service. Honored
+	// by Up's foreground session only; ignored by Start.
 	ExitCodeFrom string
-	// Wait won't return until containers reached the running|healthy state
+	// Wait won't return until containers reached the running|healthy state.
+	// Up honors it in detached mode (Attach nil), and combined with Attach it
+	// streams the logs until that state is reached, then returns leaving the
+	// containers running. The session options OnExit, ExitCodeFrom and Watch
+	// are rejected with it, see UpOptions.Validate.
 	Wait        bool
 	WaitTimeout time.Duration
-	// Services passed in the command line to be started
-	Services       []string
-	Watch          bool
+	// Services names the services the user explicitly targeted; it only
+	// scopes the log monitor of Up's foreground session. Start ignores it:
+	// narrow the project instead.
+	Services []string
+	// Watch enables watch mode during Up's foreground session; ignored by
+	// Start.
+	Watch bool
+	// NavigationMenu enables the keyboard menu of Up's foreground session;
+	// ignored by Start, and by Up when Wait is set.
 	NavigationMenu bool
 }
 
@@ -268,6 +462,31 @@ type UpOptions struct {
 	Start  StartOptions
 }
 
+// ImagePruneMode controls how aggressively `down` removes the images
+// associated with the project.
+type ImagePruneMode string
+
+const (
+	// ImagePruneNone keeps all project images.
+	ImagePruneNone ImagePruneMode = ""
+	// ImagePruneLocal removes only the images built locally by Compose
+	// (no custom tag).
+	ImagePruneLocal ImagePruneMode = "local"
+	// ImagePruneAll removes every project-associated image, remote ones
+	// included.
+	ImagePruneAll ImagePruneMode = "all"
+)
+
+// Valid reports whether the mode is one of the declared values.
+func (m ImagePruneMode) Valid() bool {
+	switch m {
+	case ImagePruneNone, ImagePruneLocal, ImagePruneAll:
+		return true
+	default:
+		return false
+	}
+}
+
 // DownOptions group options of the Down API
 type DownOptions struct {
 	// RemoveOrphans will cleanup containers that are not declared on the compose model but own the same labels
@@ -276,8 +495,11 @@ type DownOptions struct {
 	Project *types.Project
 	// Timeout override container stop timeout
 	Timeout *time.Duration
-	// Images remove image used by services. 'all': Remove all images. 'local': Remove only images that don't have a tag
-	Images string
+	// Images removes images used by the services: ImagePruneAll removes
+	// every project image, ImagePruneLocal only those without a custom tag,
+	// ImagePruneNone (the zero value) keeps them all. Down rejects any other
+	// value before touching a single resource.
+	Images ImagePruneMode
 	// Volumes remove volumes, both declared in the `volumes` section and anonymous ones
 	Volumes bool
 	// Services passed in the command line to be stopped
@@ -285,6 +507,8 @@ type DownOptions struct {
 }
 
 // ConfigOptions group options of the Config API
+//
+// Deprecated: no operation of Compose takes these options, they will be removed.
 type ConfigOptions struct {
 	// Format define the output format used to dump converted application model (json|yaml)
 	Format string
@@ -298,6 +522,8 @@ type ConfigOptions struct {
 type PushOptions struct {
 	Quiet          bool
 	IgnoreFailures bool
+	// IgnoreMissing skips the images that are not available locally instead of failing to push them
+	IgnoreMissing  bool
 	ImageMandatory bool
 }
 
@@ -341,31 +567,48 @@ type RemoveOptions struct {
 	Services []string
 }
 
+// ProcessSpec describes the process a command starts in a container: what it
+// runs, as whom, and how it is attached. It is what the Run and Exec APIs have in
+// common, and it is embedded in RunOptions and in ExecOptions.
+type ProcessSpec struct {
+	// Service is the service to run the command in
+	Service string
+	// Command is the command to run, and its arguments
+	Command []string
+	// Environment holds additional KEY=VALUE variables for the command
+	Environment []string
+	WorkingDir  string
+	User        string
+	Privileged  bool
+	Tty         bool
+	Interactive bool
+	Detach      bool
+}
+
 // RunOptions group options of the Run API
 type RunOptions struct {
-	Build *BuildOptions
+	ProcessSpec
+	// CreateOptions is embedded, but creating the one-off's dependencies
+	// only honors Build, IgnoreOrphans, RemoveOrphans, QuietPull, Recreate
+	// and RecreateDependencies; Inherit is always true, and the other fields
+	// (Timeout, Services, SkipProviders) are ignored.
+	CreateOptions
 	// Project is the compose project used to define this app. Might be nil if user ran command just with project name
 	Project           *types.Project
 	Name              string
-	Service           string
-	Command           []string
 	Entrypoint        []string
-	Detach            bool
 	AutoRemove        bool
-	Tty               bool
-	Interactive       bool
-	WorkingDir        string
-	User              string
-	Environment       []string
 	CapAdd            []string
 	CapDrop           []string
 	Labels            types.Labels
-	Privileged        bool
 	UseNetworkAliases bool
 	NoDeps            bool
-	// QuietPull makes the pulling process quiet
-	QuietPull bool
-	// used by exec
+}
+
+// ExecOptions group options of the Exec API
+type ExecOptions struct {
+	ProcessSpec
+	// Index selects the replica to target, starting at 1; 0 means the first one
 	Index int
 }
 
@@ -383,6 +626,8 @@ type AttachOptions struct {
 type EventsOptions struct {
 	Services []string
 	Consumer func(event Event) error
+	Since    string
+	Until    string
 }
 
 // Event is a container runtime event served by Events API
@@ -420,8 +665,11 @@ const (
 // PublishOptions group options of the Publish API
 type PublishOptions struct {
 	ResolveImageDigests bool
-
-	OCIVersion OCIVersion
+	Application         bool
+	WithEnvironment     bool
+	OCIVersion          OCIVersion
+	// Use plain HTTP to access registry. Should only be used for testing purpose
+	InsecureRegistry bool
 }
 
 func (e Event) String() string {
@@ -435,12 +683,16 @@ func (e Event) String() string {
 
 // ListOptions group options of the ls API
 type ListOptions struct {
+	// All takes stopped containers into account, so that a project whose
+	// containers are all stopped is listed
 	All bool
 }
 
 // PsOptions group options of the Ps API
 type PsOptions struct {
-	Project  *types.Project
+	Project *types.Project
+	// All includes the stopped containers and the one-off containers, which
+	// are both left out by default
 	All      bool
 	Services []string
 }
@@ -449,10 +701,11 @@ type PsOptions struct {
 type CopyOptions struct {
 	Source      string
 	Destination string
-	All         bool
-	Index       int
-	FollowLink  bool
-	CopyUIDGID  bool
+	// All includes the one-off containers of the service
+	All        bool
+	Index      int
+	FollowLink bool
+	CopyUIDGID bool
 }
 
 // PortPublisher hold status about published port
@@ -461,6 +714,15 @@ type PortPublisher struct {
 	TargetPort    int
 	PublishedPort int
 	Protocol      string
+}
+
+func (p PortPublisher) String() string {
+	return fmt.Sprintf("%d/%s -> %s", p.TargetPort, p.Protocol, p.HostPort())
+}
+
+// HostPort renders the host-side address the port is published on
+func (p PortPublisher) HostPort() string {
+	return net.JoinHostPort(p.URL, strconv.Itoa(p.PublishedPort))
 }
 
 // ContainerSummary hold high-level description of a container
@@ -473,9 +735,9 @@ type ContainerSummary struct {
 	Project      string
 	Service      string
 	Created      int64
-	State        string
+	State        container.ContainerState
 	Status       string
-	Health       string
+	Health       container.HealthStatus
 	ExitCode     int
 	Publishers   PortPublishers
 	Labels       map[string]string
@@ -521,18 +783,24 @@ type ContainerProcSummary struct {
 	Name      string
 	Processes [][]string
 	Titles    []string
+	Service   string
+	Replica   string
 }
 
 // ImageSummary holds container image description
 type ImageSummary struct {
-	ID            string
-	ContainerName string
-	Repository    string
-	Tag           string
-	Size          int64
+	ID          string
+	Repository  string
+	Tag         string
+	Platform    platforms.Platform
+	Size        int64
+	Created     *time.Time
+	LastTagTime time.Time
 }
 
 // ServiceStatus hold status about a service
+//
+// Deprecated: no operation of Compose returns it, it will be removed.
 type ServiceStatus struct {
 	ID         string
 	Name       string
@@ -591,16 +859,28 @@ type GenerateOptions struct {
 
 const (
 	// STARTING indicates that stack is being deployed
+	//
+	// Deprecated: Stack.Status never takes this value, it will be removed.
 	STARTING string = "Starting"
 	// RUNNING indicates that stack is deployed and services are running
+	//
+	// Deprecated: Stack.Status never takes this value, it will be removed.
 	RUNNING string = "Running"
 	// UPDATING indicates that some stack resources are being recreated
+	//
+	// Deprecated: Stack.Status never takes this value, it will be removed.
 	UPDATING string = "Updating"
 	// REMOVING indicates that stack is being deleted
+	//
+	// Deprecated: Stack.Status never takes this value, it will be removed.
 	REMOVING string = "Removing"
 	// UNKNOWN indicates unknown stack state
+	//
+	// Deprecated: Stack.Status never takes this value, it will be removed.
 	UNKNOWN string = "Unknown"
 	// FAILED indicates that stack deployment failed
+	//
+	// Deprecated: Stack.Status never takes this value, it will be removed.
 	FAILED string = "Failed"
 )
 
@@ -627,7 +907,6 @@ type LogConsumer interface {
 	Log(containerName, message string)
 	Err(containerName, message string)
 	Status(container, msg string)
-	Register(container string)
 }
 
 // ContainerEventListener is a callback to process ContainerEvent from services
@@ -635,16 +914,18 @@ type ContainerEventListener func(event ContainerEvent)
 
 // ContainerEvent notify an event has been collected on source container implementing Service
 type ContainerEvent struct {
-	Type int
-	// Container is the name of the container _without the project prefix_.
+	Type      int
+	Time      int64
+	Container *ContainerSummary
+	// Source is the name of the container _without the project prefix_.
 	//
 	// This is only suitable for display purposes within Compose, as it's
 	// not guaranteed to be unique across services.
-	Container string
-	ID        string
-	Service   string
-	Line      string
-	// ContainerEventExit only
+	Source  string
+	ID      string
+	Service string
+	Line    string
+	// ExitCode is only set on ContainerEventExited events
 	ExitCode   int
 	Restarting bool
 }
@@ -654,17 +935,19 @@ const (
 	ContainerEventLog = iota
 	// ContainerEventErr is a ContainerEvent of type log on stderr. Line is set
 	ContainerEventErr
-	// ContainerEventAttach is a ContainerEvent of type attach. First event sent about a container
-	ContainerEventAttach
+	// ContainerEventStarted let consumer know a container has been started
+	ContainerEventStarted
+	// ContainerEventRestarted let consumer know a container has been restarted
+	ContainerEventRestarted
 	// ContainerEventStopped is a ContainerEvent of type stopped.
 	ContainerEventStopped
+	// ContainerEventCreated let consumer know a new container has been created
+	ContainerEventCreated
 	// ContainerEventRecreated let consumer know container stopped but his being replaced
 	ContainerEventRecreated
-	// ContainerEventExit is a ContainerEvent of type exit. ExitCode is set
-	ContainerEventExit
-	// UserCancel user cancelled compose up, we are stopping containers
-	UserCancel
-	// HookEventLog is a ContainerEvent of type log on stdout by service hook
+	// ContainerEventExited is a ContainerEvent of type exit. ExitCode is set
+	ContainerEventExited
+	// UserCancel user canceled compose up, we are stopping containers
 	HookEventLog
 )
 
@@ -678,4 +961,26 @@ func GetImageNameOrDefault(service types.ServiceConfig, projectName string) stri
 		imageName = projectName + Separator + service.Name
 	}
 	return imageName
+}
+
+// GetDependentImages returns the additional images a service depends on beyond
+// its main image: the pre_start hook images, which run as ephemeral init
+// containers with their own image, followed by the sources of the `type: image`
+// volumes. A hook without an explicit image and a volume without a source are
+// skipped, as is a hook or volume reusing the service image, which is already
+// accounted for as the service image.
+func GetDependentImages(service types.ServiceConfig, projectName string) []string {
+	serviceImage := GetImageNameOrDefault(service, projectName)
+	var images []string
+	for _, hook := range service.PreStart {
+		if hook.Image != "" && hook.Image != serviceImage {
+			images = append(images, hook.Image)
+		}
+	}
+	for _, volume := range service.Volumes {
+		if volume.Type == types.VolumeTypeImage && volume.Source != "" && volume.Source != serviceImage {
+			images = append(images, volume.Source)
+		}
+	}
+	return images
 }

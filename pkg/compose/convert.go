@@ -20,11 +20,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	compose "github.com/compose-spec/compose-go/v2/types"
-	"github.com/docker/docker/api/types/container"
-	"github.com/docker/docker/api/types/versions"
+	"github.com/moby/moby/api/types/container"
 )
 
 // ToMobyEnv convert into []string
@@ -37,6 +37,10 @@ func ToMobyEnv(environment compose.MappingWithEquals) []string {
 			env = append(env, fmt.Sprintf("%s=%s", k, *v))
 		}
 	}
+	// environment is a map: iteration order is random, and Env ends up
+	// marshaled verbatim into the job spec sent to the Engine, whose spec
+	// hash is order-sensitive. Keys are unique, so sorting is safe.
+	slices.Sort(env)
 	return env
 }
 
@@ -69,14 +73,10 @@ func (s *composeService) ToMobyHealthCheck(ctx context.Context, check *compose.H
 	}
 	var startInterval time.Duration
 	if check.StartInterval != nil {
-		version, err := s.RuntimeVersion(ctx)
-		if err != nil {
-			return nil, err
-		}
-		if versions.LessThan(version, "1.44") {
-			return nil, errors.New("can't set healthcheck.start_interval as feature require Docker Engine v25 or later")
-		} else {
-			startInterval = time.Duration(*check.StartInterval)
+		startInterval = time.Duration(*check.StartInterval)
+		if check.StartPeriod == nil {
+			// see https://github.com/moby/moby/issues/48874
+			return nil, errors.New("healthcheck.start_interval requires healthcheck.start_period to be set")
 		}
 	}
 	return &container.HealthConfig{

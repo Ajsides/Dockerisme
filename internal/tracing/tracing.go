@@ -23,25 +23,23 @@ import (
 	"os"
 	"strings"
 
-	"github.com/docker/compose/v2/internal"
-	"go.opentelemetry.io/otel/attribute"
-
 	"github.com/docker/cli/cli/command"
+	_ "github.com/moby/buildkit/util/tracing/childprocess" //nolint:blank-imports // initializes BuildKit tracing child process propagation.
 	"github.com/moby/buildkit/util/tracing/detect"
-	_ "github.com/moby/buildkit/util/tracing/env" //nolint:blank-imports
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc"
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/sdk/resource"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	semconv "go.opentelemetry.io/otel/semconv/v1.21.0"
+
+	"github.com/docker/compose/v5/internal"
 )
 
 func init() {
 	detect.ServiceName = "compose"
-	// do not log tracing errors to stdio
-	otel.SetErrorHandler(skipErrors{})
 }
 
 // OTLPConfig contains the necessary values to initialize an OTLP client
@@ -58,6 +56,22 @@ type ShutdownFunc func(ctx context.Context) error
 
 // envMap is a convenience type for OS environment variables.
 type envMap map[string]string
+
+// ContextFromEnv returns ctx carrying the trace context found in the TRACEPARENT
+// and TRACESTATE environment variables, so that the spans of the command are
+// children of the span of the process that ran it.
+//
+// https://opentelemetry.io/docs/specs/otel/context/env-carriers/
+func ContextFromEnv(ctx context.Context) context.Context {
+	traceparent := os.Getenv("TRACEPARENT")
+	if traceparent == "" {
+		return ctx
+	}
+	return propagation.TraceContext{}.Extract(ctx, propagation.MapCarrier{
+		"traceparent": traceparent,
+		"tracestate":  os.Getenv("TRACESTATE"),
+	})
+}
 
 func InitTracing(dockerCli command.Cli) (ShutdownFunc, error) {
 	// set global propagator to tracecontext (the default is no-op).

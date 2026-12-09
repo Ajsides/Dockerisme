@@ -25,9 +25,10 @@ import (
 	"strings"
 
 	"github.com/compose-spec/compose-go/v2/types"
-	"github.com/docker/compose/v2/internal/paths"
 	"github.com/moby/patternmatcher"
 	"github.com/moby/patternmatcher/ignorefile"
+
+	"github.com/docker/compose/v5/internal/paths"
 )
 
 type dockerPathMatcher struct {
@@ -119,7 +120,7 @@ func absPatterns(absRoot string, patterns []string) []string {
 		}
 		absPattern := pPath
 		if isExclusion {
-			absPattern = fmt.Sprintf("!%s", pPath)
+			absPattern = "!" + pPath
 		}
 		absPatterns = append(absPatterns, absPattern)
 	}

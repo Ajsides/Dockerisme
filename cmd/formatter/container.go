@@ -18,21 +18,27 @@ package formatter
 
 import (
 	"fmt"
+	"net/netip"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/docker/cli/cli/command/formatter"
-	"github.com/docker/compose/v2/pkg/api"
-	"github.com/docker/docker/api/types"
-	"github.com/docker/docker/pkg/stringid"
 	"github.com/docker/go-units"
+	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/client/pkg/stringid"
+
+	"github.com/docker/compose/v5/pkg/api"
 )
 
 const (
 	defaultContainerTableFormat = "table {{.Name}}\t{{.Image}}\t{{.Command}}\t{{.Service}}\t{{.RunningFor}}\t{{.Status}}\t{{.Ports}}"
 
 	nameHeader       = "NAME"
+	namesHeader      = "NAMES"
+	exitCodeHeader   = "EXIT CODE"
+	healthHeader     = "HEALTH"
+	publishersHeader = "PUBLISHERS"
 	projectHeader    = "PROJECT"
 	serviceHeader    = "SERVICE"
 	commandHeader    = "COMMAND"
@@ -40,16 +46,20 @@ const (
 	mountsHeader     = "MOUNTS"
 	localVolumes     = "LOCAL VOLUMES"
 	networksHeader   = "NETWORKS"
+	engineHeader     = "ENGINE"
 )
 
 // NewContainerFormat returns a Format for rendering using a Context
-func NewContainerFormat(source string, quiet bool, size bool) formatter.Format {
+func NewContainerFormat(source string, quiet bool, size bool, engine bool) formatter.Format {
 	switch source {
 	case formatter.TableFormatKey, "": // table formatting is the default if none is set.
 		if quiet {
 			return formatter.DefaultQuietFormat
 		}
 		format := defaultContainerTableFormat
+		if engine {
+			format += `\t{{.Engine}}`
+		}
 		if size {
 			format += `\t{{.Size}}`
 		}
@@ -104,26 +114,34 @@ type ContainerContext struct {
 	// used in the template. It's currently only used to detect use of the .Size
 	// field which (if used) automatically sets the '--size' option when making
 	// the API call.
-	FieldsUsed map[string]interface{}
+	FieldsUsed map[string]any
 }
 
 // NewContainerContext creates a new context for rendering containers
 func NewContainerContext() *ContainerContext {
 	containerCtx := ContainerContext{}
 	containerCtx.Header = formatter.SubHeaderContext{
-		"ID":         formatter.ContainerIDHeader,
-		"Name":       nameHeader,
-		"Project":    projectHeader,
-		"Service":    serviceHeader,
-		"Image":      formatter.ImageHeader,
-		"Command":    commandHeader,
-		"CreatedAt":  formatter.CreatedAtHeader,
-		"RunningFor": runningForHeader,
-		"Ports":      formatter.PortsHeader,
-		"State":      formatter.StateHeader,
-		"Status":     formatter.StatusHeader,
-		"Size":       formatter.SizeHeader,
-		"Labels":     formatter.LabelsHeader,
+		"ID":           formatter.ContainerIDHeader,
+		"Name":         nameHeader,
+		"Names":        namesHeader,
+		"Project":      projectHeader,
+		"Service":      serviceHeader,
+		"Image":        formatter.ImageHeader,
+		"Command":      commandHeader,
+		"CreatedAt":    formatter.CreatedAtHeader,
+		"RunningFor":   runningForHeader,
+		"Ports":        formatter.PortsHeader,
+		"State":        formatter.StateHeader,
+		"Status":       formatter.StatusHeader,
+		"ExitCode":     exitCodeHeader,
+		"Health":       healthHeader,
+		"Publishers":   publishersHeader,
+		"Size":         formatter.SizeHeader,
+		"Labels":       formatter.LabelsHeader,
+		"Mounts":       mountsHeader,
+		"LocalVolumes": localVolumes,
+		"Networks":     networksHeader,
+		"Engine":       engineHeader,
 	}
 	return &containerCtx
 }
@@ -196,7 +214,7 @@ func (c *ContainerContext) ExitCode() int {
 }
 
 func (c *ContainerContext) State() string {
-	return c.c.State
+	return string(c.c.State)
 }
 
 func (c *ContainerContext) Status() string {
@@ -204,7 +222,7 @@ func (c *ContainerContext) Status() string {
 }
 
 func (c *ContainerContext) Health() string {
-	return c.c.Health
+	return string(c.c.Health)
 }
 
 func (c *ContainerContext) Publishers() api.PortPublishers {
@@ -212,10 +230,16 @@ func (c *ContainerContext) Publishers() api.PortPublishers {
 }
 
 func (c *ContainerContext) Ports() string {
-	var ports []types.Port
+	var ports []container.PortSummary
 	for _, publisher := range c.c.Publishers {
-		ports = append(ports, types.Port{
-			IP:          publisher.URL,
+		var pIP netip.Addr
+		if publisher.URL != "" {
+			if p, err := netip.ParseAddr(publisher.URL); err == nil {
+				pIP = p
+			}
+		}
+		ports = append(ports, container.PortSummary{
+			IP:          pIP,
 			PrivatePort: uint16(publisher.TargetPort),
 			PublicPort:  uint16(publisher.PublishedPort),
 			Type:        publisher.Protocol,
@@ -235,6 +259,15 @@ func (c *ContainerContext) Labels() string {
 		joinLabels = append(joinLabels, fmt.Sprintf("%s=%s", k, v))
 	}
 	return strings.Join(joinLabels, ",")
+}
+
+// Engine returns the name of the engine that runs the container, as stored in
+// the com.docker.compose.engine label, or an empty string if unset.
+func (c *ContainerContext) Engine() string {
+	if c.c.Labels == nil {
+		return ""
+	}
+	return c.c.Labels[api.ContainerEngineLabel]
 }
 
 // Label returns the value of the label with the given name or an empty string
@@ -261,7 +294,7 @@ func (c *ContainerContext) Mounts() string {
 
 // LocalVolumes returns the number of volumes using the "local" volume driver.
 func (c *ContainerContext) LocalVolumes() string {
-	return fmt.Sprintf("%d", c.c.LocalVolumes)
+	return strconv.Itoa(c.c.LocalVolumes)
 }
 
 // Networks returns a comma-separated string of networks that the container is
@@ -273,7 +306,7 @@ func (c *ContainerContext) Networks() string {
 // Size returns the container's size and virtual size (e.g. "2B (virtual 21.5MB)")
 func (c *ContainerContext) Size() string {
 	if c.FieldsUsed == nil {
-		c.FieldsUsed = map[string]interface{}{}
+		c.FieldsUsed = map[string]any{}
 	}
 	c.FieldsUsed["Size"] = struct{}{}
 	srw := units.HumanSizeWithPrecision(float64(c.c.SizeRw), 3)

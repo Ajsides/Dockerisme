@@ -20,51 +20,44 @@ import (
 	"context"
 	"strings"
 
-	moby "github.com/docker/docker/api/types"
-	"golang.org/x/sync/errgroup"
+	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/client"
 
-	"github.com/docker/compose/v2/pkg/api"
-	"github.com/docker/compose/v2/pkg/progress"
+	"github.com/docker/compose/v5/internal/concurrency"
+	"github.com/docker/compose/v5/internal/progress"
+	"github.com/docker/compose/v5/pkg/api"
 )
 
 func (s *composeService) Pause(ctx context.Context, projectName string, options api.PauseOptions) error {
-	return progress.RunWithTitle(ctx, func(ctx context.Context) error {
+	return Run(ctx, func(ctx context.Context) error {
 		return s.pause(ctx, strings.ToLower(projectName), options)
-	}, s.stdinfo(), "Pausing")
+	}, "pause", s.events)
 }
 
 func (s *composeService) pause(ctx context.Context, projectName string, options api.PauseOptions) error {
-	containers, err := s.getContainers(ctx, projectName, oneOffExclude, false, options.Services...)
-	if err != nil {
+	return s.forEachPausable(ctx, projectName, options, "Paused", func(ctx context.Context, ctr container.Summary) error {
+		_, err := s.apiClient().ContainerPause(ctx, ctr.ID, client.ContainerPauseOptions{})
 		return err
-	}
-
-	if options.Project != nil {
-		containers = containers.filter(isService(options.Project.ServiceNames()...))
-	}
-
-	w := progress.ContextWriter(ctx)
-	eg, ctx := errgroup.WithContext(ctx)
-	containers.forEach(func(container moby.Container) {
-		eg.Go(func() error {
-			err := s.apiClient().ContainerPause(ctx, container.ID)
-			if err == nil {
-				eventName := getContainerProgressName(container)
-				w.Event(progress.NewEvent(eventName, progress.Done, "Paused"))
-			}
-			return err
-		})
 	})
-	return eg.Wait()
 }
 
 func (s *composeService) UnPause(ctx context.Context, projectName string, options api.PauseOptions) error {
-	return progress.Run(ctx, func(ctx context.Context) error {
+	return Run(ctx, func(ctx context.Context) error {
 		return s.unPause(ctx, strings.ToLower(projectName), options)
-	}, s.stdinfo())
+	}, "unpause", s.events)
 }
 
 func (s *composeService) unPause(ctx context.Context, projectName string, options api.PauseOptions) error {
+	return s.forEachPausable(ctx, projectName, options, "Unpaused", func(ctx context.Context, ctr container.Summary) error {
+		_, err := s.apiClient().ContainerUnpause(ctx, ctr.ID, client.ContainerUnpauseOptions{})
+		return err
+	})
+}
+
+// forEachPausable runs fn concurrently on the containers pause and unpause act on:
+// those of the selected services, one-off containers excluded. Each container fn
+// succeeded on is reported as done with the given status.
+func (s *composeService) forEachPausable(ctx context.Context, projectName string, options api.PauseOptions, status string, fn func(context.Context, container.Summary) error) error {
 	containers, err := s.getContainers(ctx, projectName, oneOffExclude, false, options.Services...)
 	if err != nil {
 		return err
@@ -74,17 +67,11 @@ func (s *composeService) unPause(ctx context.Context, projectName string, option
 		containers = containers.filter(isService(options.Project.ServiceNames()...))
 	}
 
-	w := progress.ContextWriter(ctx)
-	eg, ctx := errgroup.WithContext(ctx)
-	containers.forEach(func(container moby.Container) {
-		eg.Go(func() error {
-			err = s.apiClient().ContainerUnpause(ctx, container.ID)
-			if err == nil {
-				eventName := getContainerProgressName(container)
-				w.Event(progress.NewEvent(eventName, progress.Done, "Unpaused"))
-			}
-			return err
-		})
+	return concurrency.ForEachBounded(ctx, s.maxConcurrency, containers, func(ctx context.Context, ctr container.Summary) error {
+		err := fn(ctx, ctr)
+		if err == nil {
+			s.events.On(progress.New(getContainerProgressName(ctr), api.Done, status))
+		}
+		return err
 	})
-	return eg.Wait()
 }

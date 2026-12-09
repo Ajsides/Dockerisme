@@ -18,149 +18,72 @@ package compose
 
 import (
 	"context"
-	"errors"
-	"io"
-	"time"
 
-	"github.com/docker/docker/api/types"
-	containerType "github.com/docker/docker/api/types/container"
-	"github.com/docker/docker/errdefs"
-	"github.com/docker/docker/pkg/stdcopy"
-	"github.com/sirupsen/logrus"
-	"golang.org/x/sync/errgroup"
+	"github.com/compose-spec/compose-go/v2/types"
+	"github.com/docker/cli/cli/command"
+	"github.com/moby/moby/api/types/container"
+	"golang.org/x/sync/semaphore"
 
-	"github.com/docker/compose/v2/pkg/api"
-	"github.com/docker/compose/v2/pkg/utils"
+	"github.com/docker/compose/v5/internal/logstream"
+	"github.com/docker/compose/v5/pkg/api"
 )
 
-func (s *composeService) Logs(
-	ctx context.Context,
-	projectName string,
-	consumer api.LogConsumer,
-	options api.LogOptions,
-) error {
-	var containers Containers
-	var err error
+// logs and attach live in internal/logstream: composeService serves them by
+// handing that package the engine they stream from.
 
-	if options.Index > 0 {
-		container, err := s.getSpecifiedContainer(ctx, projectName, oneOffExclude, true, options.Services[0], options.Index)
-		if err != nil {
-			return err
-		}
-		containers = append(containers, container)
-	} else {
-		containers, err = s.getContainers(ctx, projectName, oneOffExclude, true, options.Services...)
-		if err != nil {
-			return err
-		}
-	}
-
-	if options.Project != nil && len(options.Services) == 0 {
-		// we run with an explicit compose.yaml, so only consider services defined in this file
-		options.Services = options.Project.ServiceNames()
-		containers = containers.filter(isService(options.Services...))
-	}
-
-	eg, ctx := errgroup.WithContext(ctx)
-	for _, c := range containers {
-		c := c
-		eg.Go(func() error {
-			err := s.logContainers(ctx, consumer, c, options)
-			var notImplErr errdefs.ErrNotImplemented
-			if errors.As(err, &notImplErr) {
-				logrus.Warnf("Can't retrieve logs for %q: %s", getCanonicalContainerName(c), err.Error())
-				return nil
-			}
-			return err
-		})
-	}
-
-	if options.Follow {
-		containers = containers.filter(isRunning())
-		printer := newLogPrinter(consumer)
-		eg.Go(func() error {
-			_, err := printer.Run(api.CascadeIgnore, "", nil)
-			return err
-		})
-
-		for _, c := range containers {
-			printer.HandleEvent(api.ContainerEvent{
-				Type:      api.ContainerEventAttach,
-				Container: getContainerNameWithoutProject(c),
-				ID:        c.ID,
-				Service:   c.Labels[api.ServiceLabel],
-			})
-		}
-
-		eg.Go(func() error {
-			err := s.watchContainers(ctx, projectName, options.Services, nil, printer.HandleEvent, containers, func(c types.Container, t time.Time) error {
-				printer.HandleEvent(api.ContainerEvent{
-					Type:      api.ContainerEventAttach,
-					Container: getContainerNameWithoutProject(c),
-					ID:        c.ID,
-					Service:   c.Labels[api.ServiceLabel],
-				})
-				eg.Go(func() error {
-					err := s.logContainers(ctx, consumer, c, api.LogOptions{
-						Follow:     options.Follow,
-						Since:      t.Format(time.RFC3339Nano),
-						Until:      options.Until,
-						Tail:       options.Tail,
-						Timestamps: options.Timestamps,
-					})
-					var notImplErr errdefs.ErrNotImplemented
-					if errors.As(err, &notImplErr) {
-						// ignore
-						return nil
-					}
-					return err
-				})
-				return nil
-			}, func(c types.Container, t time.Time) error {
-				printer.HandleEvent(api.ContainerEvent{
-					Type:      api.ContainerEventAttach,
-					Container: "", // actual name will be set by start event
-					ID:        c.ID,
-					Service:   c.Labels[api.ServiceLabel],
-				})
-				return nil
-			})
-			printer.Stop()
-			return err
-		})
-	}
-
-	return eg.Wait()
+func (s *composeService) logStream() *logstream.Service {
+	return logstream.New(logStreamBackend{engineBackend{s}})
 }
 
-func (s *composeService) logContainers(ctx context.Context, consumer api.LogConsumer, c types.Container, options api.LogOptions) error {
-	cnt, err := s.apiClient().ContainerInspect(ctx, c.ID)
-	if err != nil {
+func (s *composeService) Logs(ctx context.Context, projectName string, consumer api.LogConsumer, options api.LogOptions) error {
+	if err := options.Validate(); err != nil {
 		return err
 	}
+	return s.logStream().Logs(ctx, projectName, consumer, options)
+}
 
-	r, err := s.apiClient().ContainerLogs(ctx, cnt.ID, containerType.LogsOptions{
-		ShowStdout: true,
-		ShowStderr: true,
-		Follow:     options.Follow,
-		Since:      options.Since,
-		Until:      options.Until,
-		Tail:       options.Tail,
-		Timestamps: options.Timestamps,
-	})
-	if err != nil {
-		return err
-	}
-	defer r.Close() //nolint:errcheck
+func (s *composeService) Attach(ctx context.Context, projectName string, options api.AttachOptions) error {
+	return s.logStream().Attach(ctx, projectName, options)
+}
 
-	name := getContainerNameWithoutProject(c)
-	w := utils.GetWriter(func(line string) {
-		consumer.Log(name, line)
-	})
-	if cnt.Config.Tty {
-		_, err = io.Copy(w, r)
-	} else {
-		_, err = stdcopy.StdCopy(w, w, r)
-	}
-	return err
+// logPrinter watches application containers and collects their logs.
+type logPrinter = logstream.Printer
+
+func newLogPrinter(consumer api.LogConsumer) logPrinter {
+	return logstream.NewPrinter(consumer)
+}
+
+// attach is what `up` attaches to its containers with.
+func (s *composeService) attach(ctx context.Context, project *types.Project, listener api.ContainerEventListener, selectedServices []string) (Containers, error) {
+	return s.logStream().AttachContainers(ctx, project, listener, selectedServices)
+}
+
+func (s *composeService) doAttachContainer(ctx context.Context, service, id, name string, listener api.ContainerEventListener) error {
+	return s.logStream().AttachContainer(ctx, service, id, name, listener)
+}
+
+func (s *composeService) inspectWithSlot(ctx context.Context, limiter *semaphore.Weighted, id string) (container.InspectResponse, error) {
+	return s.logStream().InspectWithSlot(ctx, limiter, id)
+}
+
+func (s *composeService) doLogContainer(
+	ctx context.Context,
+	limiter *semaphore.Weighted,
+	consumer api.LogConsumer,
+	name string,
+	ctr container.InspectResponse,
+	options api.LogOptions,
+	cur *logstream.Cursor,
+) error {
+	return s.logStream().DoLogContainer(ctx, limiter, consumer, name, ctr, options, cur)
+}
+
+// logStreamBackend is the engine of a composeService, as internal/logstream sees it:
+// the base engine, and the Docker CLI whose terminal streams it drives.
+type logStreamBackend struct {
+	engineBackend
+}
+
+func (b logStreamBackend) CLI() command.Cli {
+	return b.s.dockerCli
 }

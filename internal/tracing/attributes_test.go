@@ -20,7 +20,7 @@ import (
 	"testing"
 
 	"github.com/compose-spec/compose-go/v2/types"
-	"github.com/stretchr/testify/require"
+	"gotest.tools/v3/assert"
 )
 
 func TestProjectHash(t *testing.T) {
@@ -28,40 +28,40 @@ func TestProjectHash(t *testing.T) {
 		Name:       "fake-proj",
 		WorkingDir: "/tmp",
 		Services: map[string]types.ServiceConfig{
-			"foo": {Image: "fake-image"},
+			"foo": {ContainerSpec: types.ContainerSpec{Image: "fake-image"}},
 		},
 		DisabledServices: map[string]types.ServiceConfig{
-			"bar": {Image: "diff-image"},
+			"bar": {ContainerSpec: types.ContainerSpec{Image: "diff-image"}},
 		},
 	}
 	projB := &types.Project{
 		Name:       "fake-proj",
 		WorkingDir: "/tmp",
 		Services: map[string]types.ServiceConfig{
-			"foo": {Image: "fake-image"},
-			"bar": {Image: "diff-image"},
+			"foo": {ContainerSpec: types.ContainerSpec{Image: "fake-image"}},
+			"bar": {ContainerSpec: types.ContainerSpec{Image: "diff-image"}},
 		},
 	}
 	projC := &types.Project{
 		Name:       "fake-proj",
 		WorkingDir: "/tmp",
 		Services: map[string]types.ServiceConfig{
-			"foo": {Image: "fake-image"},
-			"bar": {Image: "diff-image"},
-			"baz": {Image: "yet-another-image"},
+			"foo": {ContainerSpec: types.ContainerSpec{Image: "fake-image"}},
+			"bar": {ContainerSpec: types.ContainerSpec{Image: "diff-image"}},
+			"baz": {ContainerSpec: types.ContainerSpec{Image: "yet-another-image"}},
 		},
 	}
 
 	hashA, ok := projectHash(projA)
-	require.True(t, ok)
-	require.NotEmpty(t, hashA)
+	assert.Assert(t, ok)
+	assert.Assert(t, hashA != "")
 	hashB, ok := projectHash(projB)
-	require.True(t, ok)
-	require.NotEmpty(t, hashB)
-	require.Equal(t, hashA, hashB)
+	assert.Assert(t, ok)
+	assert.Assert(t, hashB != "")
+	assert.Equal(t, hashA, hashB)
 
 	hashC, ok := projectHash(projC)
-	require.True(t, ok)
-	require.NotEmpty(t, hashC)
-	require.NotEqual(t, hashC, hashA)
+	assert.Assert(t, ok)
+	assert.Assert(t, hashC != "")
+	assert.Assert(t, hashC != hashA)
 }

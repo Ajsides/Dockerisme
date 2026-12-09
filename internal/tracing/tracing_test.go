@@ -21,14 +21,15 @@ import (
 
 	"github.com/docker/cli/cli/command"
 	"github.com/docker/cli/cli/context/store"
-	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/trace"
+	"gotest.tools/v3/assert"
 
-	"github.com/docker/compose/v2/internal/tracing"
+	"github.com/docker/compose/v5/internal/tracing"
 )
 
 var testStoreCfg = store.NewConfig(
-	func() interface{} {
-		return &map[string]interface{}{}
+	func() any {
+		return &map[string]any{}
 	},
 )
 
@@ -44,17 +45,48 @@ func TestExtractOtelFromContext(t *testing.T) {
 		Name: "test",
 		Metadata: command.DockerContext{
 			Description: t.Name(),
-			AdditionalFields: map[string]interface{}{
-				"otel": map[string]interface{}{
+			AdditionalFields: map[string]any{
+				"otel": map[string]any{
 					"OTEL_EXPORTER_OTLP_ENDPOINT": "localhost:1234",
 				},
 			},
 		},
-		Endpoints: make(map[string]interface{}),
+		Endpoints: make(map[string]any),
 	})
-	require.NoError(t, err)
+	assert.NilError(t, err)
 
 	cfg, err := tracing.ConfigFromDockerContext(st, "test")
-	require.NoError(t, err)
-	require.Equal(t, "localhost:1234", cfg.Endpoint)
+	assert.NilError(t, err)
+	assert.Equal(t, "localhost:1234", cfg.Endpoint)
+}
+
+func TestContextFromEnv(t *testing.T) {
+	t.Setenv("TRACEPARENT", "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01")
+	t.Setenv("TRACESTATE", "vendor=value")
+
+	sc := trace.SpanContextFromContext(tracing.ContextFromEnv(t.Context()))
+
+	assert.Assert(t, sc.IsValid())
+	assert.Assert(t, sc.IsRemote())
+	assert.Equal(t, sc.TraceID().String(), "0af7651916cd43dd8448eb211c80319c")
+	assert.Equal(t, sc.SpanID().String(), "b7ad6b7169203331")
+	assert.Assert(t, sc.IsSampled())
+	assert.Equal(t, sc.TraceState().String(), "vendor=value")
+}
+
+func TestContextFromEnvWithoutTraceparent(t *testing.T) {
+	t.Setenv("TRACEPARENT", "")
+	t.Setenv("TRACESTATE", "vendor=value")
+
+	sc := trace.SpanContextFromContext(tracing.ContextFromEnv(t.Context()))
+
+	assert.Assert(t, !sc.IsValid())
+}
+
+func TestContextFromEnvIgnoresInvalidTraceparent(t *testing.T) {
+	t.Setenv("TRACEPARENT", "not-a-traceparent")
+
+	sc := trace.SpanContextFromContext(tracing.ContextFromEnv(t.Context()))
+
+	assert.Assert(t, !sc.IsValid())
 }

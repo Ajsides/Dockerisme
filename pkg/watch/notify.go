@@ -17,32 +17,21 @@
 package watch
 
 import (
-	"errors"
 	"expvar"
-	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strconv"
-
-	"github.com/tilt-dev/fsnotify"
 )
 
 var numberOfWatches = expvar.NewInt("watch.naive.numberOfWatches")
 
-type FileEvent struct {
-	path string
-}
+type FileEvent string
 
 func NewFileEvent(p string) FileEvent {
 	if !filepath.IsAbs(p) {
-		panic(fmt.Sprintf("NewFileEvent only accepts absolute paths. Actual: %s", p))
+		panic("NewFileEvent only accepts absolute paths. Actual: " + p)
 	}
-	return FileEvent{path: p}
-}
-
-func (e FileEvent) Path() string {
-	return e.path
+	return FileEvent(p)
 }
 
 type Notify interface {
@@ -74,6 +63,15 @@ type PathMatcher interface {
 	MatchesEntireDir(file string) (bool, error)
 }
 
+// AnyMatcher is a PathMatcher to match any path
+type AnyMatcher struct{}
+
+func (AnyMatcher) Matches(f string) (bool, error)          { return true, nil }
+func (AnyMatcher) MatchesEntireDir(f string) (bool, error) { return true, nil }
+
+var _ PathMatcher = AnyMatcher{}
+
+// EmptyMatcher is a PathMatcher to match no path
 type EmptyMatcher struct{}
 
 func (EmptyMatcher) Matches(f string) (bool, error)          { return false, nil }
@@ -81,8 +79,8 @@ func (EmptyMatcher) MatchesEntireDir(f string) (bool, error) { return false, nil
 
 var _ PathMatcher = EmptyMatcher{}
 
-func NewWatcher(paths []string, ignore PathMatcher) (Notify, error) {
-	return newWatcher(paths, ignore)
+func NewWatcher(paths []string) (Notify, error) {
+	return newWatcher(paths)
 }
 
 const WindowsBufferSizeEnvVar = "COMPOSE_WATCH_WINDOWS_BUFFER_SIZE"
@@ -98,10 +96,6 @@ func DesiredWindowsBufferSize() int {
 		}
 	}
 	return defaultBufferSize
-}
-
-func IsWindowsShortReadError(err error) bool {
-	return runtime.GOOS == "windows" && !errors.Is(err, fsnotify.ErrEventOverflow)
 }
 
 type CompositePathMatcher struct {

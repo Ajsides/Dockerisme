@@ -18,37 +18,21 @@ package compose
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"os"
+	"os/exec"
+	"sort"
+	"strings"
+	"time"
 
 	"github.com/compose-spec/compose-go/v2/types"
-	"github.com/containerd/platforms"
-	"github.com/docker/buildx/build"
-	"github.com/docker/buildx/builder"
-	"github.com/docker/buildx/controller/pb"
-	"github.com/docker/buildx/store/storeutil"
-	"github.com/docker/buildx/util/buildflags"
-	xprogress "github.com/docker/buildx/util/progress"
 	"github.com/docker/cli/cli/command"
-	cliopts "github.com/docker/cli/opts"
-	"github.com/docker/compose/v2/internal/tracing"
-	"github.com/docker/compose/v2/pkg/api"
-	"github.com/docker/compose/v2/pkg/progress"
-	"github.com/docker/compose/v2/pkg/utils"
-	"github.com/docker/docker/api/types/container"
-	bclient "github.com/moby/buildkit/client"
-	"github.com/moby/buildkit/session"
-	"github.com/moby/buildkit/session/auth/authprovider"
-	"github.com/moby/buildkit/session/secrets/secretsprovider"
-	"github.com/moby/buildkit/session/sshforward/sshprovider"
-	"github.com/moby/buildkit/util/entitlements"
-	"github.com/moby/buildkit/util/progress/progressui"
-	specs "github.com/opencontainers/image-spec/specs-go/v1"
+	"github.com/moby/moby/client"
 	"github.com/sirupsen/logrus"
 
-	// required to get default driver registered
-	_ "github.com/docker/buildx/driver/docker"
+	"github.com/docker/compose/v5/internal/build"
+	"github.com/docker/compose/v5/internal/tracing"
+	"github.com/docker/compose/v5/pkg/api"
+	"github.com/docker/compose/v5/pkg/utils"
 )
 
 func (s *composeService) Build(ctx context.Context, project *types.Project, options api.BuildOptions) error {
@@ -56,174 +40,32 @@ func (s *composeService) Build(ctx context.Context, project *types.Project, opti
 	if err != nil {
 		return err
 	}
-	return progress.RunWithTitle(ctx, func(ctx context.Context) error {
-		_, err := s.build(ctx, project, options, nil)
-		return err
-	}, s.stdinfo(), "Building")
-}
-
-//nolint:gocyclo
-func (s *composeService) build(ctx context.Context, project *types.Project, options api.BuildOptions, localImages map[string]string) (map[string]string, error) {
-	imageIDs := map[string]string{}
-	serviceToBuild := types.Services{}
-
-	var policy types.DependencyOption = types.IgnoreDependencies
-	if options.Deps {
-		policy = types.IncludeDependencies
-	}
-	err := project.ForEachService(options.Services, func(serviceName string, service *types.ServiceConfig) error {
-		if service.Build == nil {
-			return nil
-		}
-		image := api.GetImageNameOrDefault(*service, project.Name)
-		_, localImagePresent := localImages[image]
-		if localImagePresent && service.PullPolicy != types.PullPolicyBuild {
-			return nil
-		}
-		serviceToBuild[serviceName] = *service
-		return nil
-	}, policy)
-	if err != nil || len(serviceToBuild) == 0 {
-		return imageIDs, err
-	}
-
-	bake, err := buildWithBake(s.dockerCli)
-	if err != nil {
-		return nil, err
-	}
-	if bake {
-		return s.doBuildBake(ctx, project, serviceToBuild, options)
-	}
-
-	// Initialize buildkit nodes
-	buildkitEnabled, err := s.dockerCli.BuildKitEnabled()
-	if err != nil {
-		return nil, err
-	}
-	var (
-		b     *builder.Builder
-		nodes []builder.Node
-		w     *xprogress.Printer
-	)
-	if buildkitEnabled {
-		builderName := options.Builder
-		if builderName == "" {
-			builderName = os.Getenv("BUILDX_BUILDER")
-		}
-		b, err = builder.New(s.dockerCli, builder.WithName(builderName))
-		if err != nil {
-			return nil, err
-		}
-
-		nodes, err = b.LoadNodes(ctx)
-		if err != nil {
-			return nil, err
-		}
-
-		// Progress needs its own context that lives longer than the
-		// build one otherwise it won't read all the messages from
-		// build and will lock
-		progressCtx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-
-		if options.Quiet {
-			options.Progress = progress.ModeQuiet
-		}
-		w, err = xprogress.NewPrinter(progressCtx, os.Stdout, progressui.DisplayMode(options.Progress),
-			xprogress.WithDesc(
-				fmt.Sprintf("building with %q instance using %s driver", b.Name, b.Driver),
-				fmt.Sprintf("%s:%s", b.Driver, b.Name),
-			))
-		if err != nil {
-			return nil, err
-		}
-	}
-
-	// we use a pre-allocated []string to collect build digest by service index while running concurrent goroutines
-	builtDigests := make([]string, len(project.Services))
-	names := project.ServiceNames()
-	getServiceIndex := func(name string) int {
-		for idx, n := range names {
-			if n == name {
-				return idx
-			}
-		}
-		return -1
-	}
-
-	cw := progress.ContextWriter(ctx)
-	err = InDependencyOrder(ctx, project, func(ctx context.Context, name string) error {
-		service, ok := serviceToBuild[name]
-		if !ok {
-			return nil
-		}
-		serviceName := fmt.Sprintf("Service %s", name)
-
-		if !buildkitEnabled {
-			cw.Event(progress.BuildingEvent(serviceName))
-			id, err := s.doBuildClassic(ctx, project, service, options)
-			if err != nil {
+	return Run(ctx, func(ctx context.Context) error {
+		return tracing.SpanWrapFunc("project/build", tracing.ProjectOptions(ctx, project),
+			func(ctx context.Context) error {
+				builtImages, err := s.build(ctx, project, options, nil)
+				if err == nil && len(builtImages) == 0 {
+					logrus.Warn("No services to build")
+				}
 				return err
-			}
-			cw.Event(progress.BuiltEvent(serviceName))
-			builtDigests[getServiceIndex(name)] = id
-
-			if options.Push {
-				return s.push(ctx, project, api.PushOptions{})
-			}
-			return nil
-		}
-
-		if options.Memory != 0 {
-			_, _ = fmt.Fprintln(s.stderr(), "WARNING: --memory is not supported by BuildKit and will be ignored")
-		}
-
-		buildOptions, err := s.toBuildOptions(project, service, options)
-		if err != nil {
-			return err
-		}
-
-		digest, err := s.doBuildBuildkit(ctx, name, buildOptions, w, nodes)
-		if err != nil {
-			return err
-		}
-		builtDigests[getServiceIndex(name)] = digest
-
-		return nil
-	}, func(traversal *graphTraversal) {
-		traversal.maxConcurrency = s.maxConcurrency
-	})
-
-	// enforce all build event get consumed
-	if buildkitEnabled {
-		if errw := w.Wait(); errw != nil {
-			return nil, errw
-		}
-	}
-
-	if err != nil {
-		return nil, err
-	}
-
-	for i, imageDigest := range builtDigests {
-		if imageDigest != "" {
-			service := project.Services[names[i]]
-			imageRef := api.GetImageNameOrDefault(service, project.Name)
-			imageIDs[imageRef] = imageDigest
-			cw.Event(progress.BuiltEvent(names[i]))
-		}
-	}
-	return imageIDs, err
+			})(ctx)
+	}, "build", s.events)
 }
 
-func (s *composeService) ensureImagesExists(ctx context.Context, project *types.Project, buildOpts *api.BuildOptions, quietPull bool) error {
+// build serves the build of the project's services, which lives in
+// internal/build: composeService hands that package the engine it acts on.
+func (s *composeService) build(ctx context.Context, project *types.Project, options api.BuildOptions, localImages map[string]api.ImageSummary) (map[string]string, error) {
+	return build.New(buildBackend{s}).Build(ctx, project, options, localImages)
+}
+
+func (s *composeService) ensureImagesExists(ctx context.Context, project *types.Project, buildOpts *api.BuildOptions, quietPull bool, skipProviders bool) error {
 	for name, service := range project.Services {
-		if service.Image == "" && service.Build == nil {
+		if service.Provider == nil && service.Image == "" && service.Build == nil {
 			return fmt.Errorf("invalid service %q. Must specify either image or build", name)
 		}
 	}
 
-	images, err := s.getLocalImagesDigests(ctx, project)
+	images, pinnedDigests, err := s.getLocalImagesDigests(ctx, project)
 	if err != nil {
 		return err
 	}
@@ -237,6 +79,7 @@ func (s *composeService) ensureImagesExists(ctx context.Context, project *types.
 		return err
 	}
 
+	built := map[string]string{}
 	if buildOpts != nil {
 		err = tracing.SpanWrapFunc("project/build", tracing.ProjectOptions(ctx, project),
 			func(ctx context.Context) error {
@@ -246,7 +89,12 @@ func (s *composeService) ensureImagesExists(ctx context.Context, project *types.
 				}
 
 				for name, digest := range builtImages {
-					images[name] = digest
+					built[name] = digest
+					images[name] = api.ImageSummary{
+						Repository:  name,
+						ID:          digest,
+						LastTagTime: time.Now(),
+					}
 				}
 				return nil
 			},
@@ -256,307 +104,182 @@ func (s *composeService) ensureImagesExists(ctx context.Context, project *types.
 		}
 	}
 
-	// set digest as com.docker.compose.image label so we can detect outdated containers
+	// provider-backed services get their turn in the image phase: the
+	// provider makes the image available to ITS runtime (weak contract on
+	// the up path: a usable version present suffices)
+	if !skipProviders {
+		err = tracing.SpanWrapFunc("project/provider-pull", tracing.ProjectOptions(ctx, project),
+			func(ctx context.Context) error {
+				return s.ensureProviderImages(ctx, project, built, providerPullPolicyMissing)
+			},
+		)(ctx)
+		if err != nil {
+			return err
+		}
+	}
+
+	// set digest as com.docker.compose.image label so we can detect outdated
+	// containers — the single writer of that label, so the platform-pinned
+	// resolution below can't be overwritten by another code path
 	for name, service := range project.Services {
 		image := api.GetImageNameOrDefault(service, project.Name)
-		digest, ok := images[image]
+		img, ok := images[image]
 		if ok {
-			if service.Labels == nil {
-				service.Labels = types.Labels{}
-			}
-			service.CustomLabels.Add(api.ImageDigestLabel, digest)
+			// a platform-pinned service is labelled with the digest of ITS
+			// platform's manifest — see serviceImageDigest
+			digest := s.serviceImageDigest(ctx, service, image, img, pinnedDigests)
+			service.CustomLabels = service.CustomLabels.Add(api.ImageDigestLabel, digest)
 		}
+
+		resolveImageVolumes(&service, images, project.Name)
+
 		project.Services[name] = service
 	}
 	return nil
 }
 
-func (s *composeService) getLocalImagesDigests(ctx context.Context, project *types.Project) (map[string]string, error) {
-	var imageNames []string
+func resolveImageVolumes(service *types.ServiceConfig, images map[string]api.ImageSummary, projectName string) {
+	var digests []string
+	for i, vol := range service.Volumes {
+		if vol.Type != types.VolumeTypeImage {
+			continue
+		}
+		imgName := vol.Source
+		img, ok := images[imgName]
+		if !ok {
+			// check if source is another service in the project
+			imgName = api.GetImageNameOrDefault(types.ServiceConfig{Name: vol.Source}, projectName)
+			// If we still can't find it, it might be an external image that wasn't pulled yet or doesn't exist
+			if img, ok = images[imgName]; !ok {
+				continue
+			}
+		}
+		// The daemon only resolves a `type=image` mount Source that is a name/tag
+		// or a top-level image ID, not a per-platform manifest digest (which is
+		// what ImageSummary.ID holds to stay stable across attested rebuilds, see
+		// localContentDigest). Keep Source as the resolved name so mounting always
+		// works, and track the digest separately so mustRecreate can still detect
+		// a changed source image.
+		//
+		// Two accepted tradeoffs: (1) Source feeds ServiceHash, so containers
+		// created by a previous release (hashed with Source=<image ID>) are
+		// recreated once on upgrade — see the release note; (2) the mount is
+		// created from the mutable tag while the digest label comes from a
+		// separate inspect, so a retag racing between the two leaves the
+		// container mounting the new content under the old recorded digest
+		// until the next up recreates it. Pinning Source to a digest would
+		// close the race but reintroduce either the mount failure (#14005) or
+		// the attestation-churn recreates (#13636).
+		service.Volumes[i].Source = imgName
+		digests = append(digests, vol.Target+"="+img.ID)
+	}
+	if len(digests) > 0 {
+		sort.Strings(digests)
+		service.CustomLabels = service.CustomLabels.Add(api.ImageVolumeDigestLabel, strings.Join(digests, ","))
+	}
+}
+
+// pinnedImageDigest is the content digest of a platform-pinned service's
+// image, resolved for the service's platform rather than the host's.
+type pinnedImageDigest struct {
+	digest string
+	// from is the shared summary digest at resolution time: once a pull or
+	// build refreshed the summary, this resolution is stale and
+	// serviceImageDigest re-resolves the pinned platform, keeping the
+	// refreshed shared value only as fallback.
+	from string
+}
+
+func (s *composeService) getLocalImagesDigests(ctx context.Context, project *types.Project) (map[string]api.ImageSummary, map[string]pinnedImageDigest, error) {
+	imageNames := utils.Set[string]{}
 	for _, s := range project.Services {
-		imgName := api.GetImageNameOrDefault(s, project.Name)
-		if !utils.StringContains(imageNames, imgName) {
-			imageNames = append(imageNames, imgName)
+		imageNames.Add(api.GetImageNameOrDefault(s, project.Name))
+		for _, img := range api.GetDependentImages(s, project.Name) {
+			imageNames.Add(img)
 		}
 	}
-	imgs, err := s.getImageSummaries(ctx, imageNames)
+	inspections, err := s.inspectLocalImages(ctx, imageNames.Elements())
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	images := map[string]string{}
-	for name, info := range imgs {
-		images[name] = info.ID
+	imgs := make(map[string]api.ImageSummary, len(inspections))
+	for repoTag, inspect := range inspections {
+		imgs[repoTag] = imageSummary(repoTag, inspect)
 	}
 
-	for i, service := range project.Services {
+	pinnedDigests := map[string]pinnedImageDigest{}
+	for name, service := range project.Services {
+		if service.Platform == "" {
+			continue
+		}
 		imgName := api.GetImageNameOrDefault(service, project.Name)
-		digest, ok := images[imgName]
+		img, ok := imgs[imgName]
 		if !ok {
 			continue
 		}
-		if service.Platform != "" {
-			platform, err := platforms.Parse(service.Platform)
-			if err != nil {
-				return nil, err
-			}
-			inspect, _, err := s.apiClient().ImageInspectWithRaw(ctx, digest)
-			if err != nil {
-				return nil, err
-			}
-			actual := specs.Platform{
-				Architecture: inspect.Architecture,
-				OS:           inspect.Os,
-				Variant:      inspect.Variant,
-			}
-			if !platforms.NewMatcher(platform).Match(actual) {
-				// there is a local image, but it's for the wrong platform, so
-				// pretend it doesn't exist so that we can pull/build an image
-				// for the correct platform instead
-				delete(images, imgName)
-			}
-		}
-
-		project.Services[i].CustomLabels.Add(api.ImageDigestLabel, digest)
-
-	}
-
-	return images, nil
-}
-
-// resolveAndMergeBuildArgs returns the final set of build arguments to use for the service image build.
-//
-// First, args directly defined via `build.args` in YAML are considered.
-// Then, any explicitly passed args in opts (e.g. via `--build-arg` on the CLI) are merged, overwriting any
-// keys that already exist.
-// Next, any keys without a value are resolved using the project environment.
-//
-// Finally, standard proxy variables based on the Docker client configuration are added, but will not overwrite
-// any values if already present.
-func resolveAndMergeBuildArgs(dockerCli command.Cli, project *types.Project, service types.ServiceConfig, opts api.BuildOptions) types.MappingWithEquals {
-	result := make(types.MappingWithEquals).
-		OverrideBy(service.Build.Args).
-		OverrideBy(opts.Args).
-		Resolve(envResolver(project.Environment))
-
-	// proxy arguments do NOT override and should NOT have env resolution applied,
-	// so they're handled last
-	for k, v := range storeutil.GetProxyConfig(dockerCli) {
-		if _, ok := result[k]; !ok {
-			v := v
-			result[k] = &v
-		}
-	}
-	return result
-}
-
-func (s *composeService) toBuildOptions(project *types.Project, service types.ServiceConfig, options api.BuildOptions) (build.Options, error) {
-	plats, err := parsePlatforms(service)
-	if err != nil {
-		return build.Options{}, err
-	}
-
-	cacheFrom, err := buildflags.ParseCacheEntry(service.Build.CacheFrom)
-	if err != nil {
-		return build.Options{}, err
-	}
-	cacheTo, err := buildflags.ParseCacheEntry(service.Build.CacheTo)
-	if err != nil {
-		return build.Options{}, err
-	}
-
-	sessionConfig := []session.Attachable{
-		authprovider.NewDockerAuthProvider(s.configFile(), nil),
-	}
-	if len(options.SSHs) > 0 || len(service.Build.SSH) > 0 {
-		sshAgentProvider, err := sshAgentProvider(append(service.Build.SSH, options.SSHs...))
+		// digest selection and platform validation share the same manifest
+		// resolution (matchLocalManifest) on the inspect we already hold,
+		// otherwise the digest recorded and the platform validated could
+		// refer to different manifests of the same image
+		digest, satisfied, err := localContentDigest(inspections[imgName], service.Platform)
 		if err != nil {
-			return build.Options{}, err
+			return nil, nil, err
 		}
-		sessionConfig = append(sessionConfig, sshAgentProvider)
-	}
-
-	if len(service.Build.Secrets) > 0 {
-		secretsProvider, err := addSecretsConfig(project, service)
-		if err != nil {
-			return build.Options{}, err
-		}
-		sessionConfig = append(sessionConfig, secretsProvider)
-	}
-
-	tags := []string{api.GetImageNameOrDefault(service, project.Name)}
-	if len(service.Build.Tags) > 0 {
-		tags = append(tags, service.Build.Tags...)
-	}
-
-	allow, err := buildflags.ParseEntitlements(service.Build.Entitlements)
-	if err != nil {
-		return build.Options{}, err
-	}
-	if service.Build.Privileged {
-		allow = append(allow, entitlements.EntitlementSecurityInsecure)
-	}
-
-	imageLabels := getImageBuildLabels(project, service)
-
-	push := options.Push && service.Image != ""
-	exports := []bclient.ExportEntry{{
-		Type: "docker",
-		Attrs: map[string]string{
-			"load": "true",
-			"push": fmt.Sprint(push),
-		},
-	}}
-	if len(service.Build.Platforms) > 1 {
-		exports = []bclient.ExportEntry{{
-			Type: "image",
-			Attrs: map[string]string{
-				"push": fmt.Sprint(push),
-			},
-		}}
-	}
-
-	sp, err := build.ReadSourcePolicy()
-	if err != nil {
-		return build.Options{}, err
-	}
-
-	return build.Options{
-		Inputs: build.Inputs{
-			ContextPath:      service.Build.Context,
-			DockerfileInline: service.Build.DockerfileInline,
-			DockerfilePath:   dockerFilePath(service.Build.Context, service.Build.Dockerfile),
-			NamedContexts:    toBuildContexts(service.Build.AdditionalContexts),
-		},
-		CacheFrom:    pb.CreateCaches(cacheFrom),
-		CacheTo:      pb.CreateCaches(cacheTo),
-		NoCache:      service.Build.NoCache,
-		Pull:         service.Build.Pull,
-		BuildArgs:    flatten(resolveAndMergeBuildArgs(s.dockerCli, project, service, options)),
-		Tags:         tags,
-		Target:       service.Build.Target,
-		Exports:      exports,
-		Platforms:    plats,
-		Labels:       imageLabels,
-		NetworkMode:  service.Build.Network,
-		ExtraHosts:   service.Build.ExtraHosts.AsList(":"),
-		Ulimits:      toUlimitOpt(service.Build.Ulimits),
-		Session:      sessionConfig,
-		Allow:        allow,
-		SourcePolicy: sp,
-	}, nil
-}
-
-func toUlimitOpt(ulimits map[string]*types.UlimitsConfig) *cliopts.UlimitOpt {
-	ref := map[string]*container.Ulimit{}
-	for _, limit := range toUlimits(ulimits) {
-		ref[limit.Name] = &container.Ulimit{
-			Name: limit.Name,
-			Hard: limit.Hard,
-			Soft: limit.Soft,
-		}
-	}
-	return cliopts.NewUlimitOpt(&ref)
-}
-
-func flatten(in types.MappingWithEquals) types.Mapping {
-	out := types.Mapping{}
-	if len(in) == 0 {
-		return out
-	}
-	for k, v := range in {
-		if v == nil {
+		if !satisfied {
+			logrus.Debugf("local image %s doesn't match expected platform %s", service.Image, service.Platform)
+			// there is a local image, but it's for the wrong platform, so
+			// pretend it doesn't exist so that we can pull/build an image
+			// for the correct platform instead
+			delete(imgs, imgName)
 			continue
 		}
-		out[k] = *v
+		pinnedDigests[name] = pinnedImageDigest{digest: digest, from: img.ID}
 	}
-	return out
+
+	return imgs, pinnedDigests, nil
 }
 
-func sshAgentProvider(sshKeys types.SSHConfig) (session.Attachable, error) {
-	sshConfig := make([]sshprovider.AgentConfig, 0, len(sshKeys))
-	for _, sshKey := range sshKeys {
-		sshConfig = append(sshConfig, sshprovider.AgentConfig{
-			ID:    sshKey.ID,
-			Paths: []string{sshKey.Path},
-		})
-	}
-	return sshprovider.NewSSHAgentProvider(sshConfig)
+// buildBackend is the engine of a composeService, as internal/build sees it.
+type buildBackend struct {
+	s *composeService
 }
 
-func addSecretsConfig(project *types.Project, service types.ServiceConfig) (session.Attachable, error) {
-	var sources []secretsprovider.Source
-	for _, secret := range service.Build.Secrets {
-		config := project.Secrets[secret.Source]
-		id := secret.Source
-		if secret.Target != "" {
-			id = secret.Target
-		}
-		switch {
-		case config.File != "":
-			sources = append(sources, secretsprovider.Source{
-				ID:       id,
-				FilePath: config.File,
-			})
-		case config.Environment != "":
-			sources = append(sources, secretsprovider.Source{
-				ID:  id,
-				Env: config.Environment,
-			})
-		default:
-			return nil, fmt.Errorf("build.secrets only supports environment or file-based secrets: %q", secret.Source)
-		}
-		if secret.UID != "" || secret.GID != "" || secret.Mode != nil {
-			logrus.Warn("secrets `uid`, `gid` and `mode` are not supported by BuildKit, they will be ignored")
-		}
-	}
-	store, err := secretsprovider.NewStore(sources)
-	if err != nil {
-		return nil, err
-	}
-	return secretsprovider.NewSecretProvider(store), nil
+func (b buildBackend) CLI() command.Cli {
+	return b.s.dockerCli
 }
 
-func getImageBuildLabels(project *types.Project, service types.ServiceConfig) types.Labels {
-	ret := make(types.Labels)
-	if service.Build != nil {
-		for k, v := range service.Build.Labels {
-			ret.Add(k, v)
-		}
-	}
-
-	ret.Add(api.VersionLabel, api.ComposeVersion)
-	ret.Add(api.ProjectLabel, project.Name)
-	ret.Add(api.ServiceLabel, service.Name)
-	return ret
+func (b buildBackend) ImageBuildAPI() client.ImageBuildAPIClient {
+	return b.s.apiClient()
 }
 
-func toBuildContexts(additionalContexts types.Mapping) map[string]build.NamedContext {
-	namedContexts := map[string]build.NamedContext{}
-	for name, contextPath := range additionalContexts {
-		namedContexts[name] = build.NamedContext{Path: contextPath}
-	}
-	return namedContexts
+func (b buildBackend) Events() api.EventProcessor {
+	return b.s.events
 }
 
-func parsePlatforms(service types.ServiceConfig) ([]specs.Platform, error) {
-	if service.Build == nil || len(service.Build.Platforms) == 0 {
-		return nil, nil
-	}
+func (b buildBackend) DryRun() bool {
+	return b.s.dryRun
+}
 
-	var errs []error
-	ret := make([]specs.Platform, len(service.Build.Platforms))
-	for i := range service.Build.Platforms {
-		p, err := platforms.Parse(service.Build.Platforms[i])
-		if err != nil {
-			errs = append(errs, err)
-		} else {
-			ret[i] = p
-		}
-	}
+func (b buildBackend) ProxyConfig() map[string]*string {
+	return b.s.getProxyConfig()
+}
 
-	if err := errors.Join(errs...); err != nil {
-		return nil, err
-	}
+func (b buildBackend) MaxConcurrency() int {
+	return b.s.maxConcurrency
+}
 
-	return ret, nil
+func (b buildBackend) CanonicalBuiltDigest(ctx context.Context, imageRef, platform, builderDigest string) string {
+	return b.s.canonicalBuiltDigest(ctx, imageRef, platform, builderDigest)
+}
+
+func (b buildBackend) Push(ctx context.Context, project *types.Project, options api.PushOptions) error {
+	return b.s.push(ctx, project, options)
+}
+
+func (b buildBackend) PrepareShellOut(ctx context.Context, env types.Mapping, cmd *exec.Cmd) error {
+	return b.s.prepareShellOut(ctx, env, cmd)
+}
+
+func (b buildBackend) PropagateDockerEndpoint() ([]string, func(), error) {
+	return b.s.propagateDockerEndpoint()
 }

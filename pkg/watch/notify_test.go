@@ -27,28 +27,27 @@ import (
 	"testing"
 	"time"
 
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
+	"gotest.tools/v3/assert"
 )
 
 // Each implementation of the notify interface should have the same basic
 // behavior.
 
 func TestWindowsBufferSize(t *testing.T) {
-	orig := os.Getenv(WindowsBufferSizeEnvVar)
-	defer os.Setenv(WindowsBufferSizeEnvVar, orig) //nolint:errcheck
+	t.Run("empty value", func(t *testing.T) {
+		t.Setenv(WindowsBufferSizeEnvVar, "")
+		assert.Equal(t, defaultBufferSize, DesiredWindowsBufferSize())
+	})
 
-	err := os.Setenv(WindowsBufferSizeEnvVar, "")
-	require.NoError(t, err)
-	assert.Equal(t, defaultBufferSize, DesiredWindowsBufferSize())
+	t.Run("invalid value", func(t *testing.T) {
+		t.Setenv(WindowsBufferSizeEnvVar, "a")
+		assert.Equal(t, defaultBufferSize, DesiredWindowsBufferSize())
+	})
 
-	err = os.Setenv(WindowsBufferSizeEnvVar, "a")
-	require.NoError(t, err)
-	assert.Equal(t, defaultBufferSize, DesiredWindowsBufferSize())
-
-	err = os.Setenv(WindowsBufferSizeEnvVar, "10")
-	require.NoError(t, err)
-	assert.Equal(t, 10, DesiredWindowsBufferSize())
+	t.Run("valid value", func(t *testing.T) {
+		t.Setenv(WindowsBufferSizeEnvVar, "10")
+		assert.Equal(t, 10, DesiredWindowsBufferSize())
+	})
 }
 
 func TestNoEvents(t *testing.T) {
@@ -114,11 +113,11 @@ func TestGitBranchSwitch(t *testing.T) {
 	f.events = nil
 
 	// consume all the events in the background
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	done := f.consumeEventsInBackground(ctx)
 
 	for i, dir := range dirs {
-		for j := 0; j < count; j++ {
+		for j := range count {
 			base := fmt.Sprintf("x/y/dir-%d/x.txt", j)
 			p := filepath.Join(dir, base)
 			f.WriteFile(p, "contents")
@@ -126,7 +125,7 @@ func TestGitBranchSwitch(t *testing.T) {
 
 		if i != 0 {
 			err := os.RemoveAll(dir)
-			require.NoError(t, err)
+			assert.NilError(t, err)
 		}
 	}
 
@@ -149,7 +148,7 @@ func TestGitBranchSwitch(t *testing.T) {
 	f.assertEvents(path)
 
 	// Make sure there are no errors in the out stream
-	assert.Equal(t, "", f.out.String())
+	assert.Assert(t, f.out.String() == "")
 }
 
 func TestWatchesAreRecursive(t *testing.T) {
@@ -357,7 +356,7 @@ func TestWatchBrokenLink(t *testing.T) {
 
 	f.watch(newRoot.Path())
 	err = os.Remove(link)
-	require.NoError(t, err)
+	assert.NilError(t, err)
 	f.assertEvents(link)
 }
 
@@ -485,96 +484,6 @@ func TestWatchCountInnerFile(t *testing.T) {
 	assert.Equal(t, expectedWatches, int(numberOfWatches.Value()))
 }
 
-func TestWatchCountInnerFileWithIgnore(t *testing.T) {
-	f := newNotifyFixture(t)
-
-	root := f.paths[0]
-	ignore, _ := NewDockerPatternMatcher(root, []string{
-		"a",
-		"!a/b",
-	})
-	f.setIgnore(ignore)
-
-	a := f.JoinPath(root, "a")
-	b := f.JoinPath(a, "b")
-	file := f.JoinPath(b, "bigFile")
-	f.WriteFile(file, "hello")
-	f.assertEvents(b, file)
-
-	expectedWatches := 3
-	if isRecursiveWatcher() {
-		expectedWatches = 1
-	}
-	assert.Equal(t, expectedWatches, int(numberOfWatches.Value()))
-}
-
-func TestIgnoreCreatedDir(t *testing.T) {
-	f := newNotifyFixture(t)
-
-	root := f.paths[0]
-	ignore, _ := NewDockerPatternMatcher(root, []string{"a/b"})
-	f.setIgnore(ignore)
-
-	a := f.JoinPath(root, "a")
-	b := f.JoinPath(a, "b")
-	file := f.JoinPath(b, "bigFile")
-	f.WriteFile(file, "hello")
-	f.assertEvents(a)
-
-	expectedWatches := 2
-	if isRecursiveWatcher() {
-		expectedWatches = 1
-	}
-	assert.Equal(t, expectedWatches, int(numberOfWatches.Value()))
-}
-
-func TestIgnoreCreatedDirWithExclusions(t *testing.T) {
-	f := newNotifyFixture(t)
-
-	root := f.paths[0]
-	ignore, _ := NewDockerPatternMatcher(root,
-		[]string{
-			"a/b",
-			"c",
-			"!c/d",
-		})
-	f.setIgnore(ignore)
-
-	a := f.JoinPath(root, "a")
-	b := f.JoinPath(a, "b")
-	file := f.JoinPath(b, "bigFile")
-	f.WriteFile(file, "hello")
-	f.assertEvents(a)
-
-	expectedWatches := 2
-	if isRecursiveWatcher() {
-		expectedWatches = 1
-	}
-	assert.Equal(t, expectedWatches, int(numberOfWatches.Value()))
-}
-
-func TestIgnoreInitialDir(t *testing.T) {
-	f := newNotifyFixture(t)
-
-	root := f.TempDir("root")
-	ignore, _ := NewDockerPatternMatcher(root, []string{"a/b"})
-	f.setIgnore(ignore)
-
-	a := f.JoinPath(root, "a")
-	b := f.JoinPath(a, "b")
-	file := f.JoinPath(b, "bigFile")
-	f.WriteFile(file, "hello")
-	f.watch(root)
-
-	f.assertEvents()
-
-	expectedWatches := 3
-	if isRecursiveWatcher() {
-		expectedWatches = 2
-	}
-	assert.Equal(t, expectedWatches, int(numberOfWatches.Value()))
-}
-
 func isRecursiveWatcher() bool {
 	return runtime.GOOS == "darwin" || runtime.GOOS == "windows"
 }
@@ -585,30 +494,23 @@ type notifyFixture struct {
 	out    *bytes.Buffer
 	*TempDirFixture
 	notify Notify
-	ignore PathMatcher
 	paths  []string
 	events []FileEvent
 }
 
 func newNotifyFixture(t *testing.T) *notifyFixture {
 	out := bytes.NewBuffer(nil)
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	nf := &notifyFixture{
 		ctx:            ctx,
 		cancel:         cancel,
 		TempDirFixture: NewTempDirFixture(t),
 		paths:          []string{},
-		ignore:         EmptyMatcher{},
 		out:            out,
 	}
 	nf.watch(nf.TempDir("watched"))
 	t.Cleanup(nf.tearDown)
 	return nf
-}
-
-func (f *notifyFixture) setIgnore(ignore PathMatcher) {
-	f.ignore = ignore
-	f.rebuildWatcher()
 }
 
 func (f *notifyFixture) watch(path string) {
@@ -624,7 +526,7 @@ func (f *notifyFixture) rebuildWatcher() {
 	}
 
 	// create a new watcher
-	notify, err := NewWatcher(f.paths, f.ignore)
+	notify, err := NewWatcher(f.paths)
 	if err != nil {
 		f.T().Fatal(err)
 	}
@@ -648,7 +550,7 @@ func (f *notifyFixture) assertEvents(expected ...string) {
 	}
 
 	for i, actual := range f.events {
-		e := FileEvent{expected[i]}
+		e := FileEvent(expected[i])
 		if actual != e {
 			f.T().Fatalf("Got event %v (expected %v)", actual, e)
 		}
@@ -702,16 +604,16 @@ F:
 			f.T().Fatal(err)
 
 		case event := <-f.notify.Events():
-			if strings.Contains(event.Path(), syncPath) {
+			if strings.Contains(string(event), syncPath) {
 				break F
 			}
-			if strings.Contains(event.Path(), anySyncPath) {
+			if strings.Contains(string(event), anySyncPath) {
 				continue
 			}
 
 			// Don't bother tracking duplicate changes to the same path
 			// for testing.
-			if len(f.events) > 0 && f.events[len(f.events)-1].Path() == event.Path() {
+			if len(f.events) > 0 && f.events[len(f.events)-1] == event {
 				continue
 			}
 

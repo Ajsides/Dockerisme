@@ -18,12 +18,11 @@ package compose
 
 import (
 	"context"
-	"time"
 
 	"github.com/docker/cli/cli/command"
 	"github.com/spf13/cobra"
 
-	"github.com/docker/compose/v2/pkg/api"
+	"github.com/docker/compose/v5/pkg/api"
 )
 
 type restartOptions struct {
@@ -33,7 +32,7 @@ type restartOptions struct {
 	noDeps      bool
 }
 
-func restartCommand(p *ProjectOptions, dockerCli command.Cli, backend api.Service) *cobra.Command {
+func restartCommand(p *ProjectOptions, dockerCli command.Cli, backendOptions *BackendOptions) *cobra.Command {
 	opts := restartOptions{
 		ProjectOptions: p,
 	}
@@ -44,7 +43,7 @@ func restartCommand(p *ProjectOptions, dockerCli command.Cli, backend api.Servic
 			opts.timeChanged = cmd.Flags().Changed("timeout")
 		},
 		RunE: Adapt(func(ctx context.Context, args []string) error {
-			return runRestart(ctx, dockerCli, backend, opts, args)
+			return runRestart(ctx, dockerCli, backendOptions, opts, args)
 		}),
 		ValidArgsFunction: completeServiceNames(dockerCli, p),
 	}
@@ -55,9 +54,12 @@ func restartCommand(p *ProjectOptions, dockerCli command.Cli, backend api.Servic
 	return restartCmd
 }
 
-func runRestart(ctx context.Context, dockerCli command.Cli, backend api.Service, opts restartOptions, services []string) error {
+func runRestart(ctx context.Context, dockerCli command.Cli, backendOptions *BackendOptions, opts restartOptions, services []string) error {
 	project, name, err := opts.projectOrName(ctx, dockerCli)
 	if err != nil {
+		return err
+	}
+	if err := validateServiceNames(project, services); err != nil {
 		return err
 	}
 
@@ -68,16 +70,12 @@ func runRestart(ctx context.Context, dockerCli command.Cli, backend api.Service,
 		}
 	}
 
-	var timeout *time.Duration
-	if opts.timeChanged {
-		timeoutValue := time.Duration(opts.timeout) * time.Second
-		timeout = &timeoutValue
-	}
-
-	return backend.Restart(ctx, name, api.RestartOptions{
-		Timeout:  timeout,
-		Services: services,
-		Project:  project,
-		NoDeps:   opts.noDeps,
+	return withBackend(dockerCli, backendOptions, func(backend api.Compose) error {
+		return backend.Restart(ctx, name, api.RestartOptions{
+			Timeout:  optionalTimeout(opts.timeout, opts.timeChanged),
+			Services: services,
+			Project:  project,
+			NoDeps:   opts.noDeps,
+		})
 	})
 }

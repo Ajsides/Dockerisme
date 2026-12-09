@@ -19,16 +19,18 @@ package compose
 import (
 	"context"
 	"fmt"
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 
-	"github.com/docker/cli/cli/command"
-
+	"github.com/compose-spec/compose-go/v2/cli"
 	"github.com/compose-spec/compose-go/v2/types"
-	"golang.org/x/exp/maps"
-
-	"github.com/docker/compose/v2/pkg/api"
+	"github.com/docker/cli/cli/command"
 	"github.com/spf13/cobra"
+
+	"github.com/docker/compose/v5/pkg/api"
+	"github.com/docker/compose/v5/pkg/compose"
 )
 
 type scaleOptions struct {
@@ -36,7 +38,7 @@ type scaleOptions struct {
 	noDeps bool
 }
 
-func scaleCommand(p *ProjectOptions, dockerCli command.Cli, backend api.Service) *cobra.Command {
+func scaleCommand(p *ProjectOptions, dockerCli command.Cli, backendOptions *BackendOptions) *cobra.Command {
 	opts := scaleOptions{
 		ProjectOptions: p,
 	}
@@ -49,9 +51,9 @@ func scaleCommand(p *ProjectOptions, dockerCli command.Cli, backend api.Service)
 			if err != nil {
 				return err
 			}
-			return runScale(ctx, dockerCli, backend, opts, serviceTuples)
+			return runScale(ctx, dockerCli, backendOptions, opts, serviceTuples)
 		}),
-		ValidArgsFunction: completeServiceNames(dockerCli, p),
+		ValidArgsFunction: completeScaleArgs(dockerCli, p),
 	}
 	flags := scaleCmd.Flags()
 	flags.BoolVar(&opts.noDeps, "no-deps", false, "Don't start linked services")
@@ -59,12 +61,30 @@ func scaleCommand(p *ProjectOptions, dockerCli command.Cli, backend api.Service)
 	return scaleCmd
 }
 
-func runScale(ctx context.Context, dockerCli command.Cli, backend api.Service, opts scaleOptions, serviceReplicaTuples map[string]int) error {
-	services := maps.Keys(serviceReplicaTuples)
-	project, _, err := opts.ToProject(ctx, dockerCli, services)
+func runScale(ctx context.Context, dockerCli command.Cli, backendOptions *BackendOptions, opts scaleOptions, serviceReplicaTuples map[string]int) error {
+	backend, err := compose.NewComposeService(dockerCli, backendOptions.Options...)
 	if err != nil {
 		return err
 	}
+
+	services := slices.Sorted(maps.Keys(serviceReplicaTuples))
+	project, _, err := opts.ToProject(ctx, dockerCli, backend, services, warnUnsupportedAttributes, cli.WithoutEnvironmentResolution)
+	if err != nil {
+		return err
+	}
+
+	// resolve environment after the project has been reduced to selected services,
+	// so env_file declared by unrelated services doesn't need to exist
+	project, err = project.WithServicesEnvironmentResolved(true)
+	if err != nil {
+		return err
+	}
+
+	// resolve DOCKER_DEFAULT_PLATFORM into service.Platform exactly like
+	// `up`/`create` do: Platform feeds the service config-hash, so scale
+	// hashing a different value would recreate every container. scale never
+	// builds, so build.platforms conflicts are not validated here.
+	resolvePlatforms(project)
 
 	if opts.noDeps {
 		if project, err = project.WithSelectedServices(services, types.IgnoreDependencies); err != nil {
@@ -72,16 +92,17 @@ func runScale(ctx context.Context, dockerCli command.Cli, backend api.Service, o
 		}
 	}
 
-	for key, value := range serviceReplicaTuples {
-		service, err := project.GetService(key)
-		if err != nil {
-			return err
-		}
-		service.SetScale(value)
-		project.Services[key] = service
-	}
+	return backend.Scale(ctx, project, api.ScaleOptions{Replicas: serviceReplicaTuples})
+}
 
-	return backend.Scale(ctx, project, api.ScaleOptions{Services: services})
+func setServiceScale(project *types.Project, name string, replicas int) error {
+	service, err := project.GetService(name)
+	if err != nil {
+		return err
+	}
+	service.SetScale(replicas)
+	project.Services[name] = service
+	return nil
 }
 
 func parseServicesReplicasArgs(args []string) (map[string]int, error) {
@@ -94,6 +115,9 @@ func parseServicesReplicasArgs(args []string) (map[string]int, error) {
 		intValue, err := strconv.Atoi(val)
 		if err != nil {
 			return nil, fmt.Errorf("invalid scale specifier: can't parse replica value as int: %v", arg)
+		}
+		if intValue < 0 {
+			return nil, fmt.Errorf("invalid scale specifier: replica count must be a non-negative integer: %s", arg)
 		}
 		serviceReplicaTuples[key] = intValue
 	}

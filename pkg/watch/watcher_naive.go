@@ -1,5 +1,4 @@
-//go:build !darwin
-// +build !darwin
+//go:build !fsnotify
 
 /*
    Copyright 2020 Docker Compose CLI authors
@@ -20,6 +19,7 @@
 package watch
 
 import (
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -27,9 +27,10 @@ import (
 	"runtime"
 	"strings"
 
-	pathutil "github.com/docker/compose/v2/internal/paths"
 	"github.com/sirupsen/logrus"
 	"github.com/tilt-dev/fsnotify"
+
+	pathutil "github.com/docker/compose/v5/internal/paths"
 )
 
 // A naive file watcher that uses the plain fsnotify API.
@@ -46,14 +47,16 @@ type naiveNotify struct {
 	// structure, so we can filter the list quickly.
 	notifyList map[string]bool
 
-	ignore PathMatcher
-
 	isWatcherRecursive bool
 	watcher            *fsnotify.Watcher
 	events             chan fsnotify.Event
 	wrappedEvents      chan FileEvent
 	errors             chan error
 	numWatches         int64
+
+	// addWatch registers a path with the watcher. A field so tests can inject
+	// a permission error, which a process running as root cannot produce.
+	addWatch func(path string) error
 }
 
 func (d *naiveNotify) Start() error {
@@ -92,7 +95,7 @@ func (d *naiveNotify) Start() error {
 				return fmt.Errorf("notify.Add(%q): %w", name, err)
 			}
 		} else {
-			err = d.add(filepath.Dir(name))
+			err = d.addWatch(filepath.Dir(name))
 			if err != nil {
 				return fmt.Errorf("notify.Add(%q): %w", filepath.Dir(name), err)
 			}
@@ -106,41 +109,49 @@ func (d *naiveNotify) Start() error {
 
 func (d *naiveNotify) watchRecursively(dir string) error {
 	if d.isWatcherRecursive {
-		err := d.add(dir)
+		err := d.addWatch(dir)
 		if err == nil || os.IsNotExist(err) {
 			return nil
 		}
 		return fmt.Errorf("watcher.Add(%q): %w", dir, err)
 	}
 
-	return filepath.WalkDir(dir, func(path string, info fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
+	return filepath.WalkDir(dir, d.walkAndAdd)
+}
 
-		if !info.IsDir() {
-			return nil
-		}
-
-		shouldSkipDir, err := d.shouldSkipDir(path)
-		if err != nil {
-			return err
-		}
-
-		if shouldSkipDir {
-			logrus.Debugf("Ignoring directory and its contents (recursively): %s", path)
+// walkAndAdd puts a watch on every directory of the tree being walked.
+func (d *naiveNotify) walkAndAdd(path string, info fs.DirEntry, err error) error {
+	if err != nil {
+		// A directory we are not allowed to read is not a reason to abandon the
+		// whole watch: we simply cannot see inside it, so skip it and carry on.
+		if os.IsPermission(err) {
+			logrus.Debugf("Not watching %s: %v", path, err)
 			return filepath.SkipDir
 		}
+		return err
+	}
 
-		err = d.add(path)
-		if err != nil {
-			if os.IsNotExist(err) {
-				return nil
-			}
-			return fmt.Errorf("watcher.Add(%q): %w", path, err)
-		}
+	if !info.IsDir() {
 		return nil
-	})
+	}
+
+	if d.shouldSkipDir(path) {
+		logrus.Debugf("Ignoring directory and its contents (recursively): %s", path)
+		return filepath.SkipDir
+	}
+
+	err = d.addWatch(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		if os.IsPermission(err) {
+			logrus.Debugf("Not watching %s: %v", path, err)
+			return filepath.SkipDir
+		}
+		return fmt.Errorf("watcher.Add(%q): %w", path, err)
+	}
+	return nil
 }
 
 func (d *naiveNotify) Close() error {
@@ -157,7 +168,7 @@ func (d *naiveNotify) Errors() chan error {
 	return d.errors
 }
 
-func (d *naiveNotify) loop() { //nolint:gocyclo
+func (d *naiveNotify) loop() {
 	defer close(d.wrappedEvents)
 	for e := range d.events {
 		// The Windows fsnotify event stream sometimes gets events with empty names
@@ -168,14 +179,14 @@ func (d *naiveNotify) loop() { //nolint:gocyclo
 
 		if e.Op&fsnotify.Create != fsnotify.Create {
 			if d.shouldNotify(e.Name) {
-				d.wrappedEvents <- FileEvent{e.Name}
+				d.wrappedEvents <- FileEvent(e.Name)
 			}
 			continue
 		}
 
 		if d.isWatcherRecursive {
 			if d.shouldNotify(e.Name) {
-				d.wrappedEvents <- FileEvent{e.Name}
+				d.wrappedEvents <- FileEvent(e.Name)
 			}
 			continue
 		}
@@ -185,59 +196,57 @@ func (d *naiveNotify) loop() { //nolint:gocyclo
 		// because it's a bit more elegant that way.
 		//
 		// TODO(dbentley): if there's a delete should we call d.watcher.Remove to prevent leaking?
-		err := filepath.WalkDir(e.Name, func(path string, info fs.DirEntry, err error) error {
-			if err != nil {
-				return err
-			}
-
-			if d.shouldNotify(path) {
-				d.wrappedEvents <- FileEvent{path}
-			}
-
-			// TODO(dmiller): symlinks 😭
-
-			shouldWatch := false
-			if info.IsDir() {
-				// watch directories unless we can skip them entirely
-				shouldSkipDir, err := d.shouldSkipDir(path)
-				if err != nil {
-					return err
-				}
-				if shouldSkipDir {
-					return filepath.SkipDir
-				}
-
-				shouldWatch = true
-			} else {
-				// watch files that are explicitly named, but don't watch others
-				_, ok := d.notifyList[path]
-				if ok {
-					shouldWatch = true
-				}
-			}
-			if shouldWatch {
-				err := d.add(path)
-				if err != nil && !os.IsNotExist(err) {
-					logrus.Infof("Error watching path %s: %s", e.Name, err)
-				}
-			}
-			return nil
-		})
+		err := filepath.WalkDir(e.Name, d.walkAndNotify(e.Name))
 		if err != nil && !os.IsNotExist(err) {
 			logrus.Infof("Error walking directory %s: %s", e.Name, err)
 		}
 	}
 }
 
-func (d *naiveNotify) shouldNotify(path string) bool {
-	ignore, err := d.ignore.Matches(path)
-	if err != nil {
-		logrus.Infof("Error matching path %q: %v", path, err)
-	} else if ignore {
-		logrus.Tracef("Ignoring event for path: %v", path)
-		return false
-	}
+// walkAndNotify fires an event for every path under name, watching the
+// directories it goes through.
+func (d *naiveNotify) walkAndNotify(name string) fs.WalkDirFunc {
+	return func(path string, info fs.DirEntry, err error) error {
+		if err != nil {
+			if os.IsPermission(err) {
+				logrus.Debugf("Not watching %s: %v", path, err)
+				return filepath.SkipDir
+			}
+			return err
+		}
 
+		if d.shouldNotify(path) {
+			d.wrappedEvents <- FileEvent(path)
+		}
+
+		// TODO(dmiller): symlinks 😭
+
+		shouldWatch := false
+		if info.IsDir() {
+			// watch directories unless we can skip them entirely
+			if d.shouldSkipDir(path) {
+				return filepath.SkipDir
+			}
+
+			shouldWatch = true
+		} else {
+			// watch files that are explicitly named, but don't watch others
+			_, ok := d.notifyList[path]
+			if ok {
+				shouldWatch = true
+			}
+		}
+		if shouldWatch {
+			err := d.addWatch(path)
+			if err != nil && !os.IsNotExist(err) {
+				logrus.Infof("Error watching path %s: %s", name, err)
+			}
+		}
+		return nil
+	}
+}
+
+func (d *naiveNotify) shouldNotify(path string) bool {
 	if _, ok := d.notifyList[path]; ok {
 		// We generally don't care when directories change at the root of an ADD
 		stat, err := os.Lstat(path)
@@ -253,19 +262,10 @@ func (d *naiveNotify) shouldNotify(path string) bool {
 	return false
 }
 
-func (d *naiveNotify) shouldSkipDir(path string) (bool, error) {
+func (d *naiveNotify) shouldSkipDir(path string) bool {
 	// If path is directly in the notifyList, we should always watch it.
 	if d.notifyList[path] {
-		return false, nil
-	}
-
-	skip, err := d.ignore.MatchesEntireDir(path)
-	if err != nil {
-		return false, fmt.Errorf("shouldSkipDir: %w", err)
-	}
-
-	if skip {
-		return true, nil
+		return false
 	}
 
 	// Suppose we're watching
@@ -282,10 +282,10 @@ func (d *naiveNotify) shouldSkipDir(path string) (bool, error) {
 	//   (i.e., to cover the "path doesn't exist" case).
 	for root := range d.notifyList {
 		if pathutil.IsChild(root, path) || pathutil.IsChild(path, root) {
-			return false, nil
+			return false
 		}
 	}
-	return true, nil
+	return true
 }
 
 func (d *naiveNotify) add(path string) error {
@@ -298,15 +298,11 @@ func (d *naiveNotify) add(path string) error {
 	return nil
 }
 
-func newWatcher(paths []string, ignore PathMatcher) (Notify, error) {
-	if ignore == nil {
-		return nil, fmt.Errorf("newWatcher: ignore is nil")
-	}
-
+func newWatcher(paths []string) (Notify, error) {
 	fsw, err := fsnotify.NewWatcher()
 	if err != nil {
 		if strings.Contains(err.Error(), "too many open files") && runtime.GOOS == "linux" {
-			return nil, fmt.Errorf("Hit OS limits creating a watcher.\n" +
+			return nil, errors.New("hit OS limits creating a watcher.\n" +
 				"Run 'sysctl fs.inotify.max_user_instances' to check your inotify limits.\n" +
 				"To raise them, run 'sudo sysctl fs.inotify.max_user_instances=1024'")
 		}
@@ -314,8 +310,10 @@ func newWatcher(paths []string, ignore PathMatcher) (Notify, error) {
 	}
 	MaybeIncreaseBufferSize(fsw)
 
-	err = fsw.SetRecursive()
-	isWatcherRecursive := err == nil
+	isWatcherRecursive, err := setRecursive(fsw)
+	if err != nil {
+		return nil, err
+	}
 
 	wrappedEvents := make(chan FileEvent)
 	notifyList := make(map[string]bool, len(paths))
@@ -332,13 +330,13 @@ func newWatcher(paths []string, ignore PathMatcher) (Notify, error) {
 
 	wmw := &naiveNotify{
 		notifyList:         notifyList,
-		ignore:             ignore,
 		watcher:            fsw,
 		events:             fsw.Events,
 		wrappedEvents:      wrappedEvents,
 		errors:             fsw.Errors,
 		isWatcherRecursive: isWatcherRecursive,
 	}
+	wmw.addWatch = wmw.add
 
 	return wmw, nil
 }
@@ -350,7 +348,7 @@ func greatestExistingAncestors(paths []string) ([]string, error) {
 	for _, p := range paths {
 		newP, err := greatestExistingAncestor(p)
 		if err != nil {
-			return nil, fmt.Errorf("Finding ancestor of %s: %w", p, err)
+			return nil, fmt.Errorf("finding ancestor of %s: %w", p, err)
 		}
 		result = append(result, newP)
 	}

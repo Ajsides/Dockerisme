@@ -10,7 +10,8 @@ long: |-
     `--no-attach` to prevent output to be flooded by some verbose services.
 
     When the command exits, all containers are stopped. Running `docker compose up --detach` starts the containers in the
-    background and leaves them running.
+    background and leaves them running. With `--wait`, the command exits once the services are running or healthy, and
+    leaves them running.
 
     If there are existing containers for a service, and the service’s configuration or image was changed after the
     container’s creation, `docker compose up` picks up the changes by stopping and recreating the containers
@@ -20,6 +21,19 @@ long: |-
 
     If the process encounters an error, the exit code for this command is `1`.
     If the process is interrupted using `SIGINT` (ctrl + C) or `SIGTERM`, the containers are stopped, and the exit code is `0`.
+
+    ### Pre-start hook failures
+
+    When a `pre_start` lifecycle hook exits with a non-zero code, Compose stops the service startup and retains the
+    hook’s container so you can inspect what went wrong:
+
+    ```console
+    $ docker ps -a --filter label=com.docker.compose.hook=pre_start
+    $ docker logs <container-id>
+    ```
+
+    On the next `compose up`, any retained hook containers for the same service are cleaned up automatically before the
+    hook runs again. Running `compose down` also removes them.
 usage: docker compose up [OPTIONS] [SERVICE...]
 pname: docker compose
 plink: docker_compose.yaml
@@ -211,6 +225,16 @@ options:
       experimentalcli: false
       kubernetes: false
       swarm: false
+    - option: quiet-build
+      value_type: bool
+      default_value: "false"
+      description: Suppress the build output
+      deprecated: false
+      hidden: false
+      experimental: false
+      experimentalcli: false
+      kubernetes: false
+      swarm: false
     - option: quiet-pull
       value_type: bool
       default_value: "false"
@@ -279,7 +303,8 @@ options:
     - option: wait
       value_type: bool
       default_value: "false"
-      description: Wait for services to be running|healthy. Implies detached mode.
+      description: |
+        Wait for services to be running|healthy, streaming their logs unless --detach is set
       deprecated: false
       hidden: false
       experimental: false
@@ -309,7 +334,7 @@ options:
       experimentalcli: false
       kubernetes: false
       swarm: false
-    - option: "y"
+    - option: "yes"
       shorthand: "y"
       value_type: bool
       default_value: "false"
